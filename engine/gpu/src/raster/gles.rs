@@ -82,6 +82,13 @@ const TEXTURE_KEEP_FLUSHES: u64 = 600;
 /// batches a program nothing drew with is kept for once the driver ran out
 /// of room.
 const PROGRAM_KEEP_FLUSHES: u64 = 600;
+const PROGRAM_LIMIT: usize = 256;
+const MAX_PROGRAM_LIMIT: usize = 4096;
+
+fn programs_to_evict<T: Copy + Eq>(mut programs: Vec<T>, limit: usize, protected: Option<T>, used: impl Fn(T) -> u64) -> Vec<T> {
+    programs.sort_by_key(|program| (Some(*program) != protected, std::cmp::Reverse(used(*program))));
+    programs.into_iter().skip(limit).collect()
+}
 
 /// batches a surface nothing drew into or read stays for, and how often the
 /// ones past it are let go.
@@ -1939,6 +1946,7 @@ pub struct Gles {
     /// any more past a few hundred and then draws on the CPU.
     program_cap: usize,
     retried: rustc_hash::FxHashSet<ProgramKey>,
+    failed_programs: rustc_hash::FxHashMap<ProgramKey, String>,
     /// fingerprints of the sources the driver crashed on before.
     crashed: rustc_hash::FxHashSet<u64>,
     /// display transfers so far, the clock occlusion culling keeps time by.
@@ -1968,13 +1976,25 @@ pub struct Gles {
 
 impl Gles {
     pub fn new() -> Result<Gles, String> {
+        Self::new_with_program_cap(None)
+    }
+
+    pub fn new_with_program_limit(program_limit: usize) -> Result<Gles, String> {
+        let program_limit = program_limit.clamp(1, MAX_PROGRAM_LIMIT);
+        if program_limit != PROGRAM_LIMIT {
+            log::info!("keeping up to {program_limit} GLES shader programs");
+        }
+        Self::new_with_program_cap(Some(program_limit))
+    }
+
+    fn new_with_program_cap(program_limit: Option<usize>) -> Result<Gles, String> {
         let (worker, gl, compiler) = Worker::start()?;
         let worker = Arc::new(worker);
         let on = worker.clone();
-        on.run(move || Self::made(worker, gl, compiler))
+        on.run(move || Self::made(worker, gl, compiler, program_limit))
     }
 
-    fn made(worker: Arc<Worker>, gl: GlRef, compiler: Option<Compiler>) -> Result<Gles, String> {
+    fn made(worker: Arc<Worker>, gl: GlRef, compiler: Option<Compiler>, program_limit: Option<usize>) -> Result<Gles, String> {
         // SAFETY: on the GL thread, every object is made from its context
         unsafe {
             let name = format!("{} ({})", gl.get_parameter_string(glow::RENDERER), gl.get_parameter_string(glow::VERSION));
@@ -2027,7 +2047,12 @@ impl Gles {
             LOCAL.with(|local| {
                 *local.borrow_mut() = Some(Local { cache: Cached::default(), disturbed: true, uniforms, shading, inputs, indices, vertices, resident: Resident::default(), tables, tables_at: None, table_sets: Default::default(), clears: Vec::new(), occlusion: Occlusion::default() });
             });
-            let program_cap = std::env::var("ZAKURO_PROGRAM_CAP").ok().and_then(|cap| cap.parse().ok()).unwrap_or(if name.contains("r13p0") { 200 } else { 0 });
+            let program_cap = std::env::var("ZAKURO_PROGRAM_CAP")
+                .ok()
+                .and_then(|cap| cap.parse().ok())
+                .or(program_limit)
+                .unwrap_or(if name.contains("r13p0") { 200 } else { PROGRAM_LIMIT })
+                .min(MAX_PROGRAM_LIMIT);
             let mut gles = Gles {
                 gl,
                 worker,
@@ -2079,6 +2104,7 @@ impl Gles {
                 room_wait: 600,
                 program_cap,
                 retried: Default::default(),
+                failed_programs: Default::default(),
                 crashed: crashed(),
                 pictures: 0,
                 warned_logic_op: false,
@@ -3252,6 +3278,9 @@ impl Gles {
     /// making it, unless wait.
     fn program(&mut self, constants: &[u32; FRAGMENT_CONSTANTS], writes_depth: bool, lighting: &[u32], vertex: u64, wait: bool, inputs: Option<&dyn Fn() -> String>) -> Result<Option<glow::Program>, String> {
         let key = (*constants, writes_depth, lighting.to_vec(), vertex);
+        if let Some(error) = self.failed_programs.get(&key) {
+            return Err(error.clone());
+        }
         if let Some(&program) = self.programs.get(&key) {
             if !self.precached.is_empty() && !self.preloading {
                 if let Some(setup) = self.precached.remove(&key) {
@@ -3333,10 +3362,23 @@ impl Gles {
             Err(error) if error != REFUSED && self.retried.insert(key.clone()) => {
                 log::warn!("{error}");
                 self.make_room("the driver could not build a program");
-                build_program(&self.gl, &compiled, &fragment, cached.as_deref())?
+                match build_program(&self.gl, &compiled, &fragment, cached.as_deref()) {
+                    Ok(program) => program,
+                    Err(error) => {
+                        self.failed_programs.insert(key.clone(), error.clone());
+                        return Err(error);
+                    }
+                }
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                self.failed_programs.insert(key.clone(), error.clone());
+                return Err(error);
+            }
         };
+        if self.precaching {
+            delete_program(&self.gl, program);
+            return Ok(None);
+        }
         self.programs.insert(key.clone(), program);
         self.note_program(&key);
         self.cap_programs(&key);
@@ -3358,17 +3400,13 @@ impl Gles {
         if self.programs.len() <= self.program_cap {
             return;
         }
-        let mut oldest: Vec<(u64, ProgramKey)> = self.programs.iter().filter(|(key, _)| *key != kept).map(|(key, program)| (self.program_used.get(program).copied().unwrap_or(0), key.clone())).collect();
-        oldest.sort_unstable_by_key(|(at, _)| *at);
-        let mut programs = Vec::new();
-        for (at, key) in oldest.into_iter().take(self.programs.len() - self.program_cap * 4 / 5) {
-            if at == self.flushes {
-                break;
-            }
-            if let Some(program) = self.programs.remove(&key) {
-                self.program_used.remove(&program);
-                programs.push(program);
-            }
+        let programs = programs_to_evict(self.programs.values().copied().collect(), self.program_cap, self.programs.get(kept).copied(), |program| {
+            self.program_used.get(&program).copied().unwrap_or(0)
+        });
+        let gone: rustc_hash::FxHashSet<_> = programs.iter().copied().collect();
+        self.programs.retain(|_, program| !gone.contains(program));
+        for program in &programs {
+            self.program_used.remove(program);
         }
         self.fragment = None;
         self.stamped = None;
@@ -3399,7 +3437,7 @@ impl Gles {
                     self.note_program(&key);
                     self.cap_programs(&key);
                 }
-                Err(error) if error == SAVED => {}
+                Err(error) if error == RELEASED => {}
                 Err(error) if error == SKIPPED => {
                     self.inputs.remove(&key);
                     self.precached.remove(&key);
@@ -3415,6 +3453,7 @@ impl Gles {
                             continue;
                         }
                     }
+                    self.failed_programs.insert(key.clone(), error.clone());
                     self.inputs.remove(&key);
                     if key.3 != 0 {
                         for translation in self.translated.values_mut() {
@@ -5239,6 +5278,15 @@ impl Gles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn program_limit_keeps_the_recent_and_protected_entries() {
+        let used = [(1, 10), (2, 30), (3, 20)].into_iter().collect::<std::collections::HashMap<_, _>>();
+        let gone = programs_to_evict(vec![1, 2, 3, 4], 2, Some(1), |program| used.get(&program).copied().unwrap_or(0));
+        assert_eq!(gone.len(), 2);
+        assert!(gone.contains(&3));
+        assert!(gone.contains(&4));
+    }
 
     #[test]
     fn subnative_scales_use_quarter_steps() {

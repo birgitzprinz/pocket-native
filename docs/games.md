@@ -65,11 +65,17 @@ digits:
 python3 tools/title_id.py path/to/game.3ds
 ```
 
-A profile gives the game its name and the options the menu lists under
-"This game":
+A profile gives the game its name, optional renderer/audio tuning, and the
+options the menu lists under "This game". `gles_program_limit` overrides the
+default maximum number of resident GLES shader programs (between 1 and 4096;
+the default is 256). A profile's `audio_target_ms` is its initial audio queue
+target (25 to 250 ms in 25 ms steps). It adds an Audio target control under
+"This game"; the selected value is saved per game and applies on next launch:
 
 ```toml
 name = "Pokémon Omega Ruby"
+gles_program_limit = 384
+audio_target_ms = 50
 
 [[option]]
 name = "Outlines"
@@ -110,7 +116,7 @@ menu.
 ```toml
 [advanced]
 skip_bottom = true        # bottom screen skipping
-skip_right_eye = true     # the right eye's picture left out, 3D being off
+right_eye_mode = "auto"   # auto, skip (may glitch), or render both eyes
 frame_skip = 3            # most frames skipped in a row, 0 to 3
 shown_only = false        # frames the frame cap hides left undrawn
 fast = true               # speed hacks, which the next ten need
@@ -147,6 +153,11 @@ stand_ins = false         # new things drawn plainly while their shaders build,
                           # rather than left out
 new3ds = false            # a game with a New 3DS mode run as on a New 3DS
 ```
+
+`skip_right_eye` is accepted for older profiles and saved settings: `true`
+maps to `"auto"` and `false` maps to `"render"`. `"skip"` explicitly
+continues skipping detected right-eye draws even when the automatic safety
+check would disable that optimization.
 
 Only the ones that differ from these need to be listed. A game's
 `data/log.txt` lists every switch it ran with that is off its default,

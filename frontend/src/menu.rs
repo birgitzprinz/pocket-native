@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use crate::font::{rgba, Canvas};
 use crate::input::{A, B, DOWN, LEFT, MAPPED, RIGHT, UP};
 use crate::profile::Profile;
-use crate::settings::{Advanced, Aspect, Buttons, Cursor, Dpad, GameSettings, Key, Layout, Power, RightStick, Rotation, Settings, Speed, Stick, Stretch};
+use crate::settings::{Advanced, Aspect, Buttons, Cursor, Dpad, GameSettings, Key, Layout, Power, RightStick, Rotation, Settings, Speed, Stick, Stretch, AUDIO_TARGETS_MS};
 
 const PANEL: [u8; 3] = [13, 20, 32];
 const EDGE: [u8; 3] = [40, 110, 210];
@@ -37,6 +37,7 @@ enum Field {
     FrameCap,
     Power,
     Option(usize),
+    AudioTarget,
     TouchSpeed,
     Cursor,
     Buttons,
@@ -52,6 +53,7 @@ enum Field {
     Reset,
     Quit,
     Toggle(usize),
+    RightEyeMode,
     FrameSkip,
     Language,
     Region,
@@ -71,7 +73,7 @@ const ON_OFF: [&str; 2] = ["Off", "On"];
 /// the advanced settings that turn on and off, see settings::Advanced: the
 /// name, the setting, what off and on show as, and the help under the list.
 #[allow(clippy::type_complexity)]
-const TOGGLES: [(&str, fn(&mut Advanced) -> &mut bool, [&str; 2], &str); 36] = [
+const TOGGLES: [(&str, fn(&mut Advanced) -> &mut bool, [&str; 2], &str); 35] = [
     ("Bottom screen skipping", |a| &mut a.skip_bottom, ON_OFF, "Draws the bottom screen less often while it stands still. Try Off if it flickers, lags or goes black."),
     ("Speed hacks", |a| &mut a.fast, ON_OFF, "Turns the ten speed hacks below on or off together. Off is the first thing to try when a game looks wrong."),
     ("Quick surface checks", |a| &mut a.quick_checks, ON_OFF, "Checks pictures against memory at a few spots only. Try Off if old pictures or garbage stay after a scene change."),
@@ -101,7 +103,6 @@ const TOGGLES: [(&str, fn(&mut Advanced) -> &mut bool, [&str; 2], &str); 36] = [
     ("Shader prewarm", |a| &mut a.prewarm, ON_OFF, "Builds the shaders this game used before while it starts. Try Off if it will not start."),
     ("ROM read-ahead", |a| &mut a.read_ahead, ON_OFF, "Reads the parts of the game it loaded last time ahead. Try Off if loading stalls."),
     ("Shader compiling", |a| &mut a.background_shaders, ["When needed", "Background"], "Background builds new shaders with no pause, a stand-in drawn meanwhile. Try When needed for brief glitches."),
-    ("Skip the right eye", |a| &mut a.skip_right_eye, ON_OFF, "Leaves out the right eye's picture, which 2D never shows. Try Off if the top screen flickers or is wrong."),
     ("Draw only shown frames", |a| &mut a.shown_only, ON_OFF, "Leaves out the frames the frame cap never shows, easing the GPU. Try Off if it stutters."),
     ("Compressed alpha textures", |a| &mut a.etc1a4, ON_OFF, "Keeps see-through compressed textures compressed too. Try Off if a game runs slower than on 0.4.0."),
     ("New 3DS mode", |a| &mut a.new3ds, ON_OFF, "Runs a game that has a New 3DS mode in it, with its extra memory and effects. Slower on most handhelds."),
@@ -185,20 +186,26 @@ fn sections(page: Page, profile: &Profile) -> Vec<(&'static str, Vec<Field>)> {
     let toggles = |range: std::ops::RangeInclusive<usize>| range.map(Field::Toggle).collect();
     let only = |fields: Vec<Field>| fields.into_iter().filter(|&field| useful(field)).collect();
     match page {
-        Page::Main => vec![
-            ("Display", only(vec![Field::Layout, Field::Aspect, Field::Resolution, Field::Smooth, Field::Stretch, Field::Interpolate, Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving, Field::Rotation])),
-            ("Performance", only(vec![Field::FrameCap, Field::Power])),
-            ("This game", (0..profile.options.len()).map(Field::Option).collect()),
-            ("Controls", only(vec![Field::TouchSpeed, Field::Cursor, Field::Buttons, Field::LeftStick, Field::Dpad, Field::RightStick, Field::ReverseTiltX, Field::ReverseTiltY, Field::TouchControls, Field::EditControls, Field::Mapping])),
-            ("Game", vec![Field::Resume, Field::Advanced, Field::Reset, Field::Quit]),
-        ],
+        Page::Main => {
+            let mut game_fields: Vec<Field> = (0..profile.options.len()).map(Field::Option).collect();
+            if profile.audio_target_ms.is_some() {
+                game_fields.push(Field::AudioTarget);
+            }
+            vec![
+                ("Display", only(vec![Field::Layout, Field::Aspect, Field::Resolution, Field::Smooth, Field::Stretch, Field::Interpolate, Field::ShowFps, Field::ShowClock, Field::ShowBuilding, Field::ShowSaving, Field::Rotation])),
+                ("Performance", only(vec![Field::FrameCap, Field::Power])),
+                ("This game", game_fields),
+                ("Controls", only(vec![Field::TouchSpeed, Field::Cursor, Field::Buttons, Field::LeftStick, Field::Dpad, Field::RightStick, Field::ReverseTiltX, Field::ReverseTiltY, Field::TouchControls, Field::EditControls, Field::Mapping])),
+                ("Game", vec![Field::Resume, Field::Advanced, Field::Reset, Field::Quit]),
+            ]
+        }
         Page::Advanced => vec![
-            ("Applies at once", vec![Field::Toggle(0), Field::Toggle(29), Field::Toggle(30), Field::FrameSkip]),
+            ("Applies at once", vec![Field::Toggle(0), Field::RightEyeMode, Field::Toggle(29), Field::FrameSkip]),
             ("Speed hacks - requires restart", toggles(1..=11)),
-            ("Graphics - requires restart", [toggles(12..=18), vec![Field::Toggle(31)], toggles(19..=22), vec![Field::Toggle(28), Field::Toggle(33)]].concat()),
-            ("CPU - requires restart", [toggles(23..=24), toggles(34..=35)].concat()),
+            ("Graphics - requires restart", [toggles(12..=18), vec![Field::Toggle(30)], toggles(19..=22), vec![Field::Toggle(28), Field::Toggle(32)]].concat()),
+            ("CPU - requires restart", [toggles(23..=24), toggles(33..=34)].concat()),
             ("Loading - requires restart", toggles(25..=27)),
-            ("System - requires restart", vec![Field::Language, Field::Region, Field::Name, Field::Toggle(32)]),
+            ("System - requires restart", vec![Field::Language, Field::Region, Field::Name, Field::Toggle(31)]),
             ("", vec![Field::Restart, Field::Compatible, Field::Defaults, Field::Back]),
         ],
         Page::Buttons => vec![("The handheld's button for each 3DS one", (0..MAPPED.len()).map(Field::Map).collect()), ("", vec![Field::Unmap, Field::Back])],
@@ -266,6 +273,7 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             let on = game.options.get(&option.name).copied().unwrap_or(option.default);
             return (option.name.clone(), option.values[on as usize].clone());
         }
+        Field::AudioTarget => ("Audio target", format!("{} ms", game.audio_target_ms.or(profile.audio_target_ms).unwrap_or(150))),
         Field::TouchSpeed => ("Touch cursor speed", format!("{:?}", settings.touch_speed)),
         Field::Cursor => ("Touch cursor", format!("{:?}", settings.cursor)),
         Field::Buttons => ("A/B layout", format!("{:?}", settings.buttons)),
@@ -299,6 +307,14 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             let (name, setting, values, _) = TOGGLES[index];
             let mut advanced = Advanced::of(game, profile);
             return (name.to_owned(), values[*setting(&mut advanced) as usize].to_owned());
+        }
+        Field::RightEyeMode => {
+            let mode = Advanced::of(game, profile).right_eye_mode();
+            ("Right-eye rendering", match mode {
+                crate::settings::RightEyeMode::Auto => "Auto",
+                crate::settings::RightEyeMode::Skip => "Skip",
+                crate::settings::RightEyeMode::Render => "Render",
+            }.into())
         }
         Field::FrameSkip => {
             let skip = Advanced::of(game, profile).frame_skip;
@@ -349,6 +365,10 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
             let on = game.options.get(&option.name).copied().unwrap_or(option.default);
             game.options.insert(option.name.clone(), !on);
         }
+        Field::AudioTarget => {
+            let current = game.audio_target_ms.or(profile.audio_target_ms).unwrap_or(150);
+            game.audio_target_ms = Some(step(&AUDIO_TARGETS_MS, current, by));
+        }
         Field::TouchSpeed => settings.touch_speed = step(&[Speed::Slow, Speed::Normal, Speed::Fast], settings.touch_speed, by),
         Field::Cursor => settings.cursor = step(&[Cursor::Auto, Cursor::Shown, Cursor::Hidden], settings.cursor, by),
         Field::Buttons => settings.buttons = step(&[Buttons::Nintendo, Buttons::Xbox], settings.buttons, by),
@@ -362,6 +382,21 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
             let mut advanced = Advanced::of(game, profile);
             let setting = (TOGGLES[index].1)(&mut advanced);
             *setting = !*setting;
+            game.advanced = Some(advanced);
+        }
+        Field::RightEyeMode => {
+            let mut advanced = Advanced::of(game, profile);
+            let mode = step(
+                &[
+                    crate::settings::RightEyeMode::Auto,
+                    crate::settings::RightEyeMode::Skip,
+                    crate::settings::RightEyeMode::Render,
+                ],
+                advanced.right_eye_mode(),
+                by,
+            );
+            advanced.right_eye_mode = Some(mode);
+            advanced.skip_right_eye = mode != crate::settings::RightEyeMode::Render;
             game.advanced = Some(advanced);
         }
         Field::FrameSkip => {
@@ -390,8 +425,8 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
 fn help(field: Field, profile: &Profile) -> &str {
     match field {
         Field::Layout => "Where the screens go. A tap of L2 swaps them, FN or L3 with R1 switch to one big screen.",
-    Field::Aspect => "The screens' shape: as on the 3DS, scaled by whole pixels, 4:3, 16:10, 16:9, stretched, or the top one's sides cropped.",
-    Field::Resolution => "How sharp the 3D is drawn, times the 3DS's own. Lower is softer but takes less GPU; higher is sharper and takes more GPU. Restart the game for it.",
+    Field::Aspect => "Screen shape: original, integer-scaled, 4:3, 16:10, 16:9, stretched or cropped.",
+    Field::Resolution => "Higher is sharper but uses more GPU; lower is softer and faster. Restart the game.",
         Field::Smooth => "Smooths the picture as it is scaled up. Off is sharper, with uneven pixels.",
         Field::Stretch => "With a screen on each display, the screens stretched over theirs: no bars, but out of shape.",
         Field::Interpolate => "Fills in pictures halfway between a game's, up to 30 or 60 a second.",
@@ -403,6 +438,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::FrameCap => "The most pictures shown a second. Lower lasts longer and runs cooler.",
         Field::Power => "How fast the CPU and GPU run. Performance is fastest and warmest, Saver lasts longest.",
         Field::Option(index) => &profile.options[index].help,
+        Field::AudioTarget => "Lower values cut delay but may cause dropouts. Restart the game to apply.",
         Field::TouchSpeed => "How fast the right stick moves the touch cursor. R2 or R3 touches.",
         Field::Cursor => "The cursor over the bottom screen. Auto hides it on two screens but while the stick moves it.",
         Field::Buttons => "Which face buttons are A and B: where Nintendo puts them, or where Xbox does.",
@@ -418,6 +454,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Reset => "Starts the game again from the beginning.",
         Field::Quit => if cfg!(target_os = "android") { "Back to the game list." } else { "Back to EmulationStation." },
         Field::Toggle(index) => TOGGLES[index].3,
+        Field::RightEyeMode => "Auto uses the safety check; Skip forces detected right-eye draws off and may glitch; Render keeps both.",
         Field::FrameSkip => "The most pictures left out in a row while the game is behind. Off is smoother and slower.",
         Field::Language => "The console language the game is told. Games without it pick one of their own.",
         Field::Region => "The console region the game is told. A game from another region may want its own.",
@@ -822,6 +859,43 @@ mod tests {
             let count = fields.iter().filter(|&&field| field == Field::Toggle(index)).count();
             assert_eq!(count, 1, "{} is in the advanced settings {count} times", TOGGLES[index].0);
         }
+        assert_eq!(fields.iter().filter(|&&field| field == Field::RightEyeMode).count(), 1);
+    }
+
+    #[test]
+    fn right_eye_mode_can_be_changed_live_and_overrides_the_profile() {
+        let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
+
+        change(Field::RightEyeMode, 1, &mut settings, &mut game, &profile);
+        assert_eq!(Advanced::of(&game, &profile).right_eye_mode(), crate::settings::RightEyeMode::Skip);
+        change(Field::RightEyeMode, 1, &mut settings, &mut game, &profile);
+        assert_eq!(Advanced::of(&game, &profile).right_eye_mode(), crate::settings::RightEyeMode::Render);
+    }
+
+    #[test]
+    fn audio_target_can_be_selected_and_saved_per_game() {
+        let mut profile = Profile::default();
+        profile.audio_target_ms = Some(50);
+        let (settings, mut game) = (Settings::default(), GameSettings::default());
+        let fields: Vec<Field> = sections(Page::Main, &profile).into_iter().flat_map(|(_, fields)| fields).collect();
+
+        assert!(fields.contains(&Field::AudioTarget));
+        assert_eq!(label(Field::AudioTarget, &settings, &game, &profile).1, "50 ms");
+        let font = Font::load();
+        let canvas = Canvas::new(&font, (640, 480));
+        assert!(wrap(&canvas, SMALL, help(Field::AudioTarget, &profile), 400.0 - 28.0).len() <= 2);
+        change(Field::AudioTarget, 1, &mut Settings::default(), &mut game, &profile);
+        assert_eq!(game.audio_target_ms, Some(75));
+
+        let saved = toml::to_string(&game).unwrap();
+        let loaded: GameSettings = toml::from_str(&saved).unwrap();
+        assert_eq!(loaded.audio_target_ms, Some(75));
+
+        game.audio_target_ms = Some(250);
+        change(Field::AudioTarget, 1, &mut Settings::default(), &mut game, &profile);
+        assert_eq!(game.audio_target_ms, Some(25));
+
+        assert!(!sections(Page::Main, &Profile::default()).into_iter().flat_map(|(_, fields)| fields).any(|field| field == Field::AudioTarget));
     }
 
     #[test]

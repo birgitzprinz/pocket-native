@@ -67,7 +67,7 @@ fn apply_options(system: &mut System, game: &GameSettings, profile: &Profile, ba
     system.set_bottom_full_rate(full_rate);
     let advanced = Advanced::of(game, profile);
     system.set_skip_bottom(advanced.skip_bottom);
-    system.set_skip_right_eye(advanced.skip_right_eye);
+    system.set_right_eye_mode(advanced.right_eye_mode().into());
 }
 
 /// a .3ds/.cci image's title id from its header, 0 for anything else.
@@ -138,6 +138,10 @@ pub fn run(mut args: Vec<String>) {
         }
     }
     let profile = profile::find(&profile::titles_dir(), title_id_of(&path)).unwrap_or_default();
+    if game.audio_target_ms.is_some_and(|ms| !settings::AUDIO_TARGETS_MS.contains(&ms)) {
+        log::warn!("{} has an audio_target_ms not in 25..=250 ms steps of 25, ignoring it", game_path.display());
+        game.audio_target_ms = None;
+    }
     let advanced = Advanced::of(&game, &profile);
     advanced.export();
     let settings_path = settings::config_dir().join("settings.toml");
@@ -163,6 +167,7 @@ pub fn run(mut args: Vec<String>) {
         recompiled: std::env::var("ZAKURO_RECOMPILED").ok().filter(|_| advanced.recompiled).map(Into::into),
         hardware_renderer: true,
         software_draws: !advanced.gpu_drawing,
+        gles_program_limit: profile.gles_program_limit,
         data_dir: Some(data.clone()),
         language: game.language,
         region: game.region,
@@ -224,7 +229,7 @@ pub fn run(mut args: Vec<String>) {
         }
     };
     let (sound, samples) = mpsc::channel();
-    sound::play(samples);
+    sound::play(samples, game.audio_target_ms.or(profile.audio_target_ms));
 
     let font = Font::load();
     let mut menu = Menu::default();

@@ -1,4 +1,6 @@
 name = "Animal Crossing: New Leaf"
+gles_program_limit = 768
+audio_target_ms = 100
 
 # culling makes the trees flicker
 [advanced]

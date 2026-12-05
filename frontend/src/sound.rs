@@ -31,17 +31,18 @@ trait Device {
     fn idle(&mut self, _idle: bool) {}
 }
 
-pub fn play(samples: mpsc::Receiver<Vec<[i16; 2]>>) {
+pub fn play(samples: mpsc::Receiver<Vec<[i16; 2]>>, target_ms: Option<u32>) {
     std::thread::spawn(move || {
         // the device opens once the game's sound comes, after its shaders
         // are prepared: one left open and silent through minutes of that
         // came up mute on some systems
         let Ok(start) = samples.recv() else { return };
-        let Some(mut device) = open() else {
+        let Some(mut device) = open(target_ms) else {
             for _ in samples {}
             return;
         };
         let mut start = Some(start);
+        log::info!("sound queue target {:.0} ms", device.target() * 1000.0);
         let mut pacer = Pacer::new(device.target(), device.catch_up());
         let mut since_log = std::time::Instant::now();
         loop {
@@ -134,13 +135,13 @@ impl Pacer {
 }
 
 #[cfg(not(target_os = "android"))]
-fn open() -> Option<Box<dyn Device>> {
-    Alsa::open().map(|alsa| Box::new(alsa) as Box<dyn Device>)
+fn open(target_ms: Option<u32>) -> Option<Box<dyn Device>> {
+    Alsa::open(target_ms).map(|alsa| Box::new(alsa) as Box<dyn Device>)
 }
 
 #[cfg(target_os = "android")]
-fn open() -> Option<Box<dyn Device>> {
-    AAudio::open().map(|aaudio| Box::new(aaudio) as Box<dyn Device>)
+fn open(target_ms: Option<u32>) -> Option<Box<dyn Device>> {
+    AAudio::open(target_ms).map(|aaudio| Box::new(aaudio) as Box<dyn Device>)
 }
 
 /// the sound through ALSA's default device, from libasound when the system
@@ -154,11 +155,12 @@ struct Alsa {
     delay: unsafe extern "C" fn(*mut u8, *mut i64) -> i32,
     /// whether the device was found broken past recovering, said once.
     broken: bool,
+    target: f64,
 }
 
 #[cfg(not(target_os = "android"))]
 impl Alsa {
-    fn open() -> Option<Alsa> {
+    fn open(target_ms: Option<u32>) -> Option<Alsa> {
         // SAFETY: plain ALSA calls on the device this opens, with buffers
         // that live as long as each call, and functions kept no longer than
         // the library they came from
@@ -172,8 +174,10 @@ impl Alsa {
             let write = *alsa.get::<unsafe extern "C" fn(*mut u8, *const u8, u64) -> i64>(b"snd_pcm_writei\0").ok()?;
             let recover = *alsa.get::<unsafe extern "C" fn(*mut u8, i32, i32) -> i32>(b"snd_pcm_recover\0").ok()?;
             let delay = *alsa.get::<unsafe extern "C" fn(*mut u8, *mut i64) -> i32>(b"snd_pcm_delay\0").ok()?;
+            let target = target_ms.map_or(0.15, |ms| f64::from(ms) / 1000.0);
+            let buffer_time = (target * 1_000_000.0).round() as u32;
             let mut pcm = std::ptr::null_mut();
-            if open(&mut pcm, c"default".as_ptr().cast(), 0, 0) < 0 || set(pcm, 2, 3, 2, AUDIO_SAMPLE_RATE.round() as u32, 1, 150_000) < 0 {
+            if open(&mut pcm, c"default".as_ptr().cast(), 0, 0) < 0 || set(pcm, 2, 3, 2, AUDIO_SAMPLE_RATE.round() as u32, 1, buffer_time) < 0 {
                 log::warn!("could not open the sound device, playing without sound");
                 return None;
             }
@@ -182,17 +186,15 @@ impl Alsa {
                 get(pcm, &mut buffer, &mut period);
                 log::info!("sound at {} Hz, the device buffering {buffer} samples in periods of {period}", AUDIO_SAMPLE_RATE.round());
             }
-            Some(Alsa { _library: alsa, pcm, write, recover, delay, broken: false })
+            Some(Alsa { _library: alsa, pcm, write, recover, delay, broken: false, target })
         }
     }
 }
 
 #[cfg(not(target_os = "android"))]
 impl Device for Alsa {
-    /// a bit more than a tenth of a second, which the RG52 Mini's device
-    /// needs to play without gaps, as upstream found.
     fn target(&self) -> f64 {
-        0.15
+        self.target
     }
 
     /// past a second behind, and down to a second, as the RG52 Mini's lag
@@ -243,6 +245,7 @@ const AAUDIO_TARGET: f64 = 0.1;
 #[cfg(target_os = "android")]
 struct AAudio {
     stream: ndk::audio::AudioStream,
+    target: f64,
     /// the device's frames to one of the title's.
     step: f64,
     /// where the resampler is between the last frame and the next.
@@ -253,8 +256,9 @@ struct AAudio {
 
 #[cfg(target_os = "android")]
 impl AAudio {
-    fn open() -> Option<AAudio> {
+    fn open(target_ms: Option<u32>) -> Option<AAudio> {
         use ndk::audio::{AudioDirection, AudioFormat, AudioPerformanceMode, AudioSharingMode, AudioStreamBuilder};
+        let target = target_ms.map_or(AAUDIO_TARGET, |ms| f64::from(ms) / 1000.0);
         let opened = AudioStreamBuilder::new().and_then(|builder| {
             builder
                 .direction(AudioDirection::Output)
@@ -263,7 +267,7 @@ impl AAudio {
                 .sharing_mode(AudioSharingMode::Shared)
                 .performance_mode(AudioPerformanceMode::None)
                 // room for twice the target at the usual 48 kHz
-                .buffer_capacity_in_frames((AAUDIO_TARGET * 2.0 * 48_000.0) as i32)
+                .buffer_capacity_in_frames((target * 2.0 * 48_000.0) as i32)
                 .open_stream()
         });
         let stream = match opened {
@@ -278,7 +282,7 @@ impl AAudio {
         // the sound to fill it for ever
         let burst = stream.frames_per_burst().max(64);
         let rate = stream.sample_rate().max(1) as f64;
-        let wanted = ((AAUDIO_TARGET * 2.0 * rate) as u32).div_ceil(burst as u32).max(2) as i32 * burst;
+        let wanted = ((target * 2.0 * rate) as u32).div_ceil(burst as u32).max(2) as i32 * burst;
         // the size set comes back as an error from the ndk crate, which takes
         // any result but 0 for one, so it is read back instead
         let _ = stream.set_buffer_size_in_frames(wanted);
@@ -288,7 +292,7 @@ impl AAudio {
             return None;
         }
         log::info!("sound through AAudio at {rate} Hz, {burst} frames a burst, a buffer of {size} of {} frames, {:?}", stream.buffer_capacity_in_frames(), stream.performance_mode());
-        Some(AAudio { step: AUDIO_SAMPLE_RATE / rate as f64, stream, at: 0.0, last: [0.0; 2], out: Vec::new() })
+        Some(AAudio { stream, target, step: AUDIO_SAMPLE_RATE / rate as f64, at: 0.0, last: [0.0; 2], out: Vec::new() })
     }
 }
 
@@ -300,7 +304,7 @@ impl Device for AAudio {
     }
 
     fn target(&self) -> f64 {
-        AAUDIO_TARGET
+        self.target
     }
 
     fn underruns(&self) -> i32 {

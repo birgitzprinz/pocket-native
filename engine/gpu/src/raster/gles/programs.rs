@@ -14,6 +14,11 @@ pub(super) fn vertex_path(manifest: &std::path::Path, fingerprint: u64) -> std::
     std::path::PathBuf::from(dir).join(format!("{fingerprint:016x}.pica"))
 }
 
+pub(super) fn supports_program_binaries(gl: &glow::Context) -> bool {
+    // SAFETY: precaching runs on the thread with the renderer's context current.
+    unsafe { gl.get_parameter_i32(glow::NUM_PROGRAM_BINARY_FORMATS) > 0 }
+}
+
 pub(super) fn manifest_path() -> Option<std::path::PathBuf> {
     if let Some(path) = std::env::var_os("ZAKURO_SHADER_MANIFEST").filter(|value| !value.is_empty()) {
         return Some(path.into());
@@ -75,8 +80,8 @@ pub fn preparing() -> (usize, usize) {
 
 /// what the compiler threads give back for a start's program they let go.
 pub(super) const SKIPPED: &str = "skipped at the start";
-/// what they give back for a precache list's program, let go once saved.
-pub(super) const SAVED: &str = "saved for later";
+/// a program built only for the cache, whose GL object was released.
+pub(super) const RELEASED: &str = "released after precaching";
 /// one the driver turned down in an earlier start, which said why then.
 pub(super) const REFUSED: &str = "the driver turned this program down before";
 pub(super) static SKIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -640,11 +645,21 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
     if separable() {
         return build_separable(gl, vertex, fragment);
     }
-    // one the driver turned down before isn't built again, the driver's own
-    // version in the saved copy's name
+    // a program with a clear, repeatable rejection isn't built again.
     let refused = cached.map(|path| path.with_extension("refused"));
-    if refused.as_deref().and_then(|path| std::fs::read_to_string(path).ok()).is_some_and(|why| !unexplained(&why)) {
-        return Err(REFUSED.to_owned());
+    if let Some(path) = refused.as_deref() {
+        match std::fs::read_to_string(path) {
+            Ok(error) if refusal_is_permanent(&error) => return Err(REFUSED.to_owned()),
+            Ok(_) => {
+                if let Err(error) = std::fs::remove_file(path) {
+                    log::warn!("could not remove an inconclusive shader refusal at {}, {error}", path.display());
+                }
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                log::warn!("could not read shader refusal at {}, {error}", path.display());
+            }
+            Err(_) => {}
+        }
     }
     let _compiling = compiler_lock();
     let _watched = Watched;
@@ -662,6 +677,11 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
         }
         let waited = started.elapsed();
         if !loaded {
+            if let Some(path) = cached.filter(|path| path.exists()) {
+                if let Err(error) = std::fs::remove_file(path) {
+                    log::warn!("could not remove a rejected program binary at {}, {error}", path.display());
+                }
+            }
             let mut stages = [std::time::Duration::ZERO; 3];
             let sources = [(glow::VERTEX_SHADER, vertex), (glow::FRAGMENT_SHADER, fragment)];
             // both stages handed to the driver before waiting on either,
@@ -737,7 +757,9 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
             if let (Some(path), Some(binary)) = (cached, gl.get_program_binary(program)) {
                 let mut bytes = binary.format.to_le_bytes().to_vec();
                 bytes.extend_from_slice(&binary.buffer);
-                let _ = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(path, bytes));
+                if let Err(error) = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(path, bytes)) {
+                    log::warn!("could not save program binary at {}, {error}", path.display());
+                }
             }
         }
         gl.use_program(Some(program));
@@ -755,9 +777,21 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
 /// don't build it again, unless it was short of memory, which may pass, or
 /// gave no reason, as Mali r13p0 does when short of memory.
 fn refuse(path: Option<&std::path::Path>, error: &str) {
-    if let Some(path) = path.filter(|_| !error.to_lowercase().contains("memory") && !unexplained(error)) {
-        let _ = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(path, error));
+    if let Some(path) = path.filter(|_| refusal_is_permanent(error)) {
+        if let Err(error) = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(path, error)) {
+            log::warn!("could not save shader refusal at {}, {error}", path.display());
+        }
     }
+}
+
+pub(super) fn refusal_is_permanent(error: &str) -> bool {
+    let Some((_, diagnostic)) = error.split_once(", ") else { return false };
+    let diagnostic = diagnostic.trim();
+    if diagnostic.is_empty() {
+        return false;
+    }
+    let diagnostic = diagnostic.to_lowercase();
+    !["memory", "resource", "allocat", "temporar", "timeout", "context lost"].iter().any(|cause| diagnostic.contains(cause))
 }
 
 fn unexplained(error: &str) -> bool {
@@ -774,6 +808,19 @@ pub(super) struct Compile {
     pub(super) preload: bool,
     /// one from the precache list, wanted for its saved copy alone.
     pub(super) saved: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_clear_permanent_diagnostic_is_refused() {
+        assert!(!refusal_is_permanent("could not link a program, "));
+        assert!(!refusal_is_permanent("could not link a program, out of memory"));
+        assert!(!refusal_is_permanent("could not link a program, temporary driver failure"));
+        assert!(refusal_is_permanent("could not compile a shader, syntax error"));
+    }
 }
 
 /// the programs waiting for a compiler thread: those a draw needs now first,
@@ -899,9 +946,9 @@ impl Compiler {
                             unsafe { gl.finish() };
                             match result {
                                 // a list of thousands kept on the GPU fills a small one's driver
-                                Ok(program) if job.saved && job.cached.as_deref().is_some_and(std::path::Path::exists) => {
+                                Ok(program) if job.saved => {
                                     delete_program(&gl, program);
-                                    Err(SAVED.to_owned())
+                                    Err(RELEASED.to_owned())
                                 }
                                 result => result,
                             }

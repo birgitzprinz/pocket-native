@@ -50,6 +50,14 @@ pub trait GpuMemory {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RightEyeMode {
+    #[default]
+    Auto,
+    Skip,
+    Render,
+}
+
 /// a buffer, where as transfers and fills name it and how many bytes.
 type Span = (u32, u32);
 
@@ -362,7 +370,7 @@ pub struct Gpu {
     /// four of them in turn and the next ones are skipped. a picture that
     /// looked like one and was not pauses it until four more, and the third
     /// time that comes soon after it took up again turns it off for the title.
-    pub skip_right_eye: bool,
+    pub right_eye_mode: RightEyeMode,
     right_buffers: Vec<u32>,
     twins: Twins,
     stereo: bool,
@@ -462,7 +470,7 @@ impl Gpu {
             #[cfg(feature = "gles")]
             panel: None,
             skip_bottom: true,
-            skip_right_eye: true,
+            right_eye_mode: RightEyeMode::Auto,
             right_buffers: Vec::new(),
             twins: Twins::default(),
             stereo: false,
@@ -1024,7 +1032,17 @@ impl Gpu {
     /// images drawn.
     #[cfg(feature = "gles")]
     pub fn enable_hardware_renderer(&mut self, scale: f32) -> Result<String, String> {
-        let mut hardware = raster::gles::Gles::new()?;
+        self.enable_hardware_renderer_with_program_limit(scale, None)
+    }
+
+    /// like enable_hardware_renderer, with an optional per-game resident
+    /// GLES program limit.
+    #[cfg(feature = "gles")]
+    pub fn enable_hardware_renderer_with_program_limit(&mut self, scale: f32, program_limit: Option<usize>) -> Result<String, String> {
+        let mut hardware = match program_limit {
+            Some(limit) => raster::gles::Gles::new_with_program_limit(limit)?,
+            None => raster::gles::Gles::new()?,
+        };
         let scale = hardware.set_scale(scale);
         let shaded = if hardware.shades() { "" } else { ", vertices shaded on the CPU," };
         let name = format!("{} at {scale}x{shaded}", hardware.name());
@@ -1496,6 +1514,9 @@ impl Gpu {
     }
 
     fn right_eye_off(&mut self, why: &str) {
+        if self.right_eye_mode == RightEyeMode::Skip {
+            return;
+        }
         if self.right_eye_wrong {
             return;
         }
@@ -1509,6 +1530,24 @@ impl Gpu {
             log::info!("switch: right eye skipping off, {why}");
             (self.right_eye_wrong, self.right_eye_candidate) = (true, false);
         }
+    }
+
+    fn right_eye_skip_allowed(&self) -> bool {
+        match self.right_eye_mode {
+            RightEyeMode::Auto => !self.right_eye_wrong,
+            RightEyeMode::Skip => true,
+            RightEyeMode::Render => false,
+        }
+    }
+
+    fn skips_right_eye_draw(&self, speed_hacks: bool) -> bool {
+        self.right_eye_candidate
+            && self.right_eye_seen >= 4
+            && match self.right_eye_mode {
+                RightEyeMode::Auto => speed_hacks,
+                RightEyeMode::Skip => true,
+                RightEyeMode::Render => false,
+            }
     }
 
     /// whether the frame being drawn is skipped, decided at its first draw.
@@ -1532,8 +1571,8 @@ impl Gpu {
             }
             (self.screens_drawn, self.skipping_frame) = (screen, skip_draws);
             let target = self.internal[REG_COLOR_BUFFER_ADDRESS] << 3;
-            self.right_eye_candidate = screen == 2 && self.stereo && !self.right_eye_wrong && self.left_eye == Some(target);
-            let right_eye = self.right_eye_candidate && fast() && self.skip_right_eye && self.right_eye_seen >= 4;
+            self.right_eye_candidate = screen == 2 && self.stereo && self.right_eye_skip_allowed() && self.left_eye == Some(target);
+            let right_eye = self.skips_right_eye_draw(fast());
             if screen == 2 {
                 self.left_eye = None;
             }
@@ -2218,5 +2257,38 @@ mod tests {
         gpu.right_eye_seen = 5;
         gpu.right_eye_off("a short run broke");
         assert!(gpu.right_eye_wrong, "the third short run turns it off for good");
+    }
+
+    #[test]
+    fn forced_right_eye_skip_ignores_the_automatic_safety_latch() {
+        let mut gpu = Gpu::new();
+        gpu.right_eye_mode = RightEyeMode::Skip;
+        gpu.right_eye_wrong = true;
+
+        assert!(gpu.right_eye_skip_allowed());
+        gpu.right_eye_candidate = true;
+        gpu.right_eye_off("a picture taken for the right eye's went to the left");
+        assert!(gpu.right_eye_candidate);
+        assert!(gpu.right_eye_wrong);
+    }
+
+    #[test]
+    fn rendering_both_eyes_disables_right_eye_skipping() {
+        let mut gpu = Gpu::new();
+        gpu.right_eye_mode = RightEyeMode::Render;
+        assert!(!gpu.right_eye_skip_allowed());
+    }
+
+    #[test]
+    fn explicit_right_eye_skip_does_not_depend_on_the_fast_hacks_toggle() {
+        let mut gpu = Gpu::new();
+        gpu.right_eye_mode = RightEyeMode::Skip;
+        gpu.right_eye_candidate = true;
+        gpu.right_eye_seen = 4;
+        assert!(gpu.skips_right_eye_draw(false));
+
+        gpu.right_eye_mode = RightEyeMode::Auto;
+        assert!(!gpu.skips_right_eye_draw(false));
+        assert!(gpu.skips_right_eye_draw(true));
     }
 }

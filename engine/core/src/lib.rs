@@ -55,6 +55,9 @@ pub struct Config {
     /// with hardware_renderer, the host's GPU only showing the screens, the
     /// software rasterizer drawing them.
     pub software_draws: bool,
+    /// resident GLES shader programs to keep, if the game profile overrides
+    /// the renderer's default.
+    pub gles_program_limit: Option<usize>,
     /// how many times the console's resolution the host's GPU draws at, in
     /// quarters from 0.5 to 4.
     pub resolution: f32,
@@ -78,6 +81,7 @@ impl Default for Config {
             data_dir: None,
             hardware_renderer: false,
             software_draws: false,
+            gles_program_limit: None,
             resolution: 1.0,
             clock: None,
         }
@@ -1082,8 +1086,13 @@ impl System {
         self.gpu_work(&[], move |gpu, _, _| gpu.skip_bottom = skip);
     }
 
-    pub fn set_skip_right_eye(&mut self, skip: bool) {
-        self.gpu_work(&[], move |gpu, _, _| gpu.skip_right_eye = skip);
+    pub fn set_right_eye_mode(&mut self, mode: zakuro_gpu::RightEyeMode) {
+        self.gpu_work(&[], move |gpu, _, _| {
+            if gpu.right_eye_mode != mode {
+                log::info!("right-eye rendering mode: {mode:?}");
+                gpu.right_eye_mode = mode;
+            }
+        });
     }
 
     /// how many display transfers the GPU did, which grows with each new

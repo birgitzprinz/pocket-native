@@ -6,6 +6,32 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+pub const AUDIO_TARGETS_MS: [u32; 10] = [25, 50, 75, 100, 125, 150, 175, 200, 225, 250];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RightEyeMode {
+    Auto,
+    Skip,
+    Render,
+}
+
+impl Default for RightEyeMode {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+impl From<RightEyeMode> for zakuro_gpu::RightEyeMode {
+    fn from(mode: RightEyeMode) -> Self {
+        match mode {
+            RightEyeMode::Auto => Self::Auto,
+            RightEyeMode::Skip => Self::Skip,
+            RightEyeMode::Render => Self::Render,
+        }
+    }
+}
 use zakuro_core::services::cfg::{LANGUAGE_ENGLISH, REGION_USA};
 
 #[path = "../../recompiler/src/phone.rs"]
@@ -246,6 +272,8 @@ pub struct GameSettings {
     pub language: u8,
     pub region: u8,
     pub options: BTreeMap<String, bool>,
+    /// the game's audio queue target, overriding its profile default.
+    pub audio_target_ms: Option<u32>,
     pub advanced: Option<Advanced>,
     /// the screens' layout and swap the game was last left in.
     pub layout: Option<Layout>,
@@ -272,20 +300,23 @@ pub enum Key {
 
 impl Default for GameSettings {
     fn default() -> Self {
-        GameSettings { language: LANGUAGE_ENGLISH, region: REGION_USA, options: BTreeMap::new(), advanced: None, layout: None, swapped: None, frame_cap: None, buttons: BTreeMap::new() }
+        GameSettings { language: LANGUAGE_ENGLISH, region: REGION_USA, options: BTreeMap::new(), audio_target_ms: None, advanced: None, layout: None, swapped: None, frame_cap: None, buttons: BTreeMap::new() }
     }
 }
 
 /// the engine's speed hacks, each of which a game may not get along with. all
-/// but skip_bottom, skip_right_eye, frame_skip and shown_only take effect
+/// but skip_bottom, right_eye_mode, frame_skip and shown_only take effect
 /// when the game starts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Advanced {
     /// the bottom screen drawn less often while it changes little.
     pub skip_bottom: bool,
-    /// the right eye's picture left out, the 3D effect being off.
+    /// legacy setting; false means render both eyes, true means use Auto.
     pub skip_right_eye: bool,
+    /// how the right eye's picture is handled; takes precedence over the legacy setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_eye_mode: Option<RightEyeMode>,
     /// most pictures skipped in a row to keep up.
     pub frame_skip: u32,
     /// the frames the frame cap leaves unshown not drawn, in a game that
@@ -366,6 +397,7 @@ impl Default for Advanced {
         Advanced {
             skip_bottom: small,
             skip_right_eye: true,
+            right_eye_mode: None,
             frame_skip: 3,
             shown_only: false,
             fast: true,
@@ -413,6 +445,10 @@ impl Advanced {
         game.advanced.clone().or_else(|| profile.advanced.clone()).unwrap_or_default()
     }
 
+    pub fn right_eye_mode(&self) -> RightEyeMode {
+        self.right_eye_mode.unwrap_or(if self.skip_right_eye { RightEyeMode::Auto } else { RightEyeMode::Render })
+    }
+
     /// these with every speed hack a game could trip over off, and those that
     /// would make it too slow to play kept: the first thing to try when a
     /// game does not run right.
@@ -420,6 +456,7 @@ impl Advanced {
         Advanced {
             skip_bottom: false,
             skip_right_eye: false,
+            right_eye_mode: Some(RightEyeMode::Render),
             shown_only: false,
             fast: false,
             gpu_texture_copies: false,
@@ -485,6 +522,28 @@ impl Advanced {
             log::info!("switch: shader prewarm off");
             std::env::remove_var("ZAKURO_SHADER_MANIFEST");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn right_eye_mode_accepts_legacy_values_and_round_trips() {
+        let legacy_auto: Advanced = toml::from_str("skip_right_eye = true").unwrap();
+        let legacy_render: Advanced = toml::from_str("skip_right_eye = false").unwrap();
+        let explicit_skip: Advanced = toml::from_str("right_eye_mode = 'skip'").unwrap();
+
+        assert_eq!(legacy_auto.right_eye_mode(), RightEyeMode::Auto);
+        assert_eq!(legacy_render.right_eye_mode(), RightEyeMode::Render);
+        assert_eq!(explicit_skip.right_eye_mode(), RightEyeMode::Skip);
+        assert_eq!(
+            toml::from_str::<Advanced>(&toml::to_string(&explicit_skip).unwrap())
+                .unwrap()
+                .right_eye_mode(),
+            RightEyeMode::Skip
+        );
     }
 }
 

@@ -129,7 +129,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
             Err(error) => log::warn!("{error}, drawing in software with no panel"),
         }
     } else if system.config.hardware_renderer {
-        match system.gpu.enable_hardware_renderer(system.config.resolution) {
+        match system.gpu.enable_hardware_renderer_with_program_limit(system.config.resolution, system.config.gles_program_limit) {
             Ok(name) => log::info!("drawing on {name} through OpenGL ES"),
             Err(error) => log::warn!("{error}, drawing in software"),
         }

@@ -9,6 +9,12 @@ use serde::Deserialize;
 #[derive(Debug, Default, Deserialize)]
 pub struct Profile {
     pub name: String,
+    /// resident GLES programs to keep, instead of the renderer's default.
+    #[serde(default)]
+    pub gles_program_limit: Option<usize>,
+    /// default audio queue target, which the player can change in the menu.
+    #[serde(default)]
+    pub audio_target_ms: Option<u32>,
     #[serde(default, rename = "option")]
     pub options: Vec<GameOption>,
     /// the advanced settings the game needs, until the player changes them.
@@ -54,11 +60,40 @@ pub fn titles_dir() -> PathBuf {
 pub fn find(titles: &Path, title_id: u64) -> Option<Profile> {
     let path = titles.join(format!("{title_id:016X}")).join("profile.toml");
     let text = std::fs::read_to_string(&path).ok()?;
-    match toml::from_str(&text) {
-        Ok(profile) => Some(profile),
+    match toml::from_str::<Profile>(&text) {
+        Ok(mut profile) => {
+            if profile.gles_program_limit.is_some_and(|limit| !(1..=4096).contains(&limit)) {
+                log::warn!("{} has a gles_program_limit outside 1..=4096, ignoring it", path.display());
+                profile.gles_program_limit = None;
+            }
+            if profile.audio_target_ms.is_some_and(|ms| !crate::settings::AUDIO_TARGETS_MS.contains(&ms)) {
+                log::warn!("{} has an audio_target_ms not in 25..=250 ms steps of 25, ignoring it", path.display());
+                profile.audio_target_ms = None;
+            }
+            Some(profile)
+        }
         Err(error) => {
             log::warn!("{} is not readable, {error}", path.display());
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gles_program_limit_is_specific_to_animal_crossing_profile() {
+        let titles = Path::new(env!("CARGO_MANIFEST_DIR")).join("../titles");
+        assert_eq!(find(&titles, 0x0004_0000_0008_6300).unwrap().gles_program_limit, Some(768));
+        assert_eq!(find(&titles, 0x0004_0000_0017_5E00).unwrap().gles_program_limit, None);
+    }
+
+    #[test]
+    fn audio_target_is_specific_to_animal_crossing_profile() {
+        let titles = Path::new(env!("CARGO_MANIFEST_DIR")).join("../titles");
+        assert_eq!(find(&titles, 0x0004_0000_0008_6300).unwrap().audio_target_ms, Some(100));
+        assert_eq!(find(&titles, 0x0004_0000_0017_5E00).unwrap().audio_target_ms, None);
     }
 }

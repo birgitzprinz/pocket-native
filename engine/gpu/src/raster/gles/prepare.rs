@@ -48,8 +48,12 @@ impl Gles {
             let _ = vertex_path(&path, 0).parent().map(std::fs::remove_dir_all);
             return;
         }
+        if !supports_program_binaries(&self.gl) {
+            log::info!("{} skipped because this driver does not support program binaries", path.display());
+            return;
+        }
         let started = std::time::Instant::now();
-        self.preloading = true;
+        (self.preloading, self.precaching) = (true, true);
         // the compiler threads take the list, the GL thread left free for
         // the frontend to show them building, which it waits on before the
         // game starts
@@ -116,7 +120,7 @@ impl Gles {
             }
             programs += began.elapsed();
         }
-        self.preloading = false;
+        (self.preloading, self.precaching) = (false, false);
         if repeated > 0 {
             let fresh = path.with_extension("txt.new");
             let written = std::fs::write(&fresh, kept.iter().map(|line| format!("{line}\n")).collect::<String>()).and_then(|()| std::fs::rename(&fresh, &path));
@@ -177,6 +181,9 @@ impl Gles {
     /// one of the vertex list's shaders, file:entry, and a setup as the
     /// manifest keeps them. what it missed is built as the game needs it.
     pub(super) fn preload_precache(&mut self) {
+        if !supports_program_binaries(&self.gl) {
+            return;
+        }
         let prewarm = std::env::var_os("ZAKURO_SHADER_MANIFEST").is_some();
         let Some(list) = std::env::var_os("ZAKURO_VERTEX_LIST").map(std::path::PathBuf::from).filter(|_| prewarm && !self.generic) else { return };
         let dir = list.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
