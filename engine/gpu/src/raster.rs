@@ -576,7 +576,7 @@ fn fetch_arrays<M: GpuMemory>(
                                 bytes
                             }
                         };
-                        arrays.push(host::FetchedArray { bytes, stride: loader.stride });
+                        arrays.push(host::FetchedArray { bytes, stride: loader.stride, changed: fast && meshes.rewritten(start, list) });
                         uploaded[l] = Some(arrays.len() - 1);
                         arrays.len() - 1
                     }
@@ -597,15 +597,38 @@ fn fetch_arrays<M: GpuMemory>(
 /// the component, the way to_vertex reads them.
 #[cfg(feature = "gles")]
 fn output_semantics(registers: &[u32]) -> [u32; 24] {
+    // the same as the draw before's, most of the time
+    thread_local! {
+        static LAST: std::cell::Cell<([u32; 9], [u32; 24])> = const { std::cell::Cell::new(([u32::MAX; 9], [0; 24])) };
+    }
+    let mut key = [registers[REG_VS_OUTPUT_MASK]; 9];
+    key[..8].copy_from_slice(&registers[REG_SHADER_OUTPUT_TOTAL..REG_SHADER_OUTPUT_MAP + 7]);
+    LAST.with(|last| {
+        let (was, semantics) = last.get();
+        if was == key {
+            return semantics;
+        }
+        let semantics = output_semantics_of(registers);
+        last.set((key, semantics));
+        semantics
+    })
+}
+
+#[cfg(feature = "gles")]
+fn output_semantics_of(registers: &[u32]) -> [u32; 24] {
     let map = read_output_map(registers);
     let mask = registers[REG_VS_OUTPUT_MASK] & 0xFFFF;
     // the output register behind each attribute, as pack_outputs packs them
-    let enabled: Vec<usize> = (0..shader::OUTPUT_REGISTERS).filter(|r| mask == 0 || mask & (1 << r) != 0).collect();
+    let mut enabled = [usize::MAX; shader::OUTPUT_REGISTERS];
+    for (at, register) in (0..shader::OUTPUT_REGISTERS).filter(|r| mask == 0 || mask & (1 << r) != 0).enumerate() {
+        enabled[at] = register;
+    }
     let slot = |slot: Option<(usize, usize)>| match slot {
         None => host::MISSING,
-        Some((attribute, component)) => {
-            enabled.get(attribute).map_or(host::ZERO, |&register| (register * 4 + component) as u32)
-        }
+        Some((attribute, component)) => match enabled.get(attribute) {
+            Some(&register) if register != usize::MAX => (register * 4 + component) as u32,
+            _ => host::ZERO,
+        },
     };
     let [t0, t1, t2] = map.texcoords;
     let slots = map
@@ -976,8 +999,9 @@ struct MeshCache {
     indices: rustc_hash::FxHashMap<(u32, u32, bool), (Checked, Arc<[u32]>, (u32, u32), Arc<[u32]>, Arc<[u8]>)>,
     arrays: rustc_hash::FxHashMap<(u32, usize), (Checked, Arc<[u8]>)>,
     bytes: usize,
-    /// meshes found changed, by address, and the list they were found in.
-    changed: rustc_hash::FxHashMap<u32, u64>,
+    /// meshes found changed, by address, the list they were last found in
+    /// and how many times running.
+    changed: rustc_hash::FxHashMap<u32, (u64, u32)>,
 }
 
 /// the list a mesh was read in, the journal's stamp when it was last
@@ -1000,7 +1024,7 @@ impl MeshCache {
     /// it was read in the last few hundred lists and is not one found
     /// changed lately.
     fn trusted(&self, addr: u32, len: u32, (checked, stamp, flushed): Checked, list: u64) -> Option<Checked> {
-        if list - checked >= MESH_TRUSTED_LISTS || self.changed.get(&addr).is_some_and(|&at| list - at < MESH_DOUBTED_LISTS) {
+        if list - checked >= MESH_TRUSTED_LISTS || self.changed.get(&addr).is_some_and(|&(at, _)| list - at < MESH_DOUBTED_LISTS) {
             return None;
         }
         let (written, now) = crate::journal::written_since(stamp, addr, len);
@@ -1017,7 +1041,14 @@ impl MeshCache {
         if self.changed.len() >= 1 << 16 {
             self.changed.clear();
         }
-        self.changed.insert(addr, list);
+        let times = self.changed.get(&addr).filter(|&&(at, _)| list - at < MESH_DOUBTED_LISTS).map_or(1, |&(_, times)| times + 1);
+        self.changed.insert(addr, (list, times));
+    }
+
+    /// whether a mesh at this address was found changed again and again of
+    /// late, most likely rewritten every frame.
+    fn rewritten(&self, addr: u32, list: u64) -> bool {
+        self.changed.get(&addr).is_some_and(|&(at, times)| times > 1 && list - at < MESH_DOUBTED_LISTS)
     }
 
     fn make_room(&mut self, more: usize) {

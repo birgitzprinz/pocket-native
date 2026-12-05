@@ -20,7 +20,7 @@ use registers::*;
 pub use overlay::{fitted, Overlay, OverlayMesh, OverlayTexture, OverlayVertex};
 pub use renderer::{DrawCall, Renderer, SoftwareRenderer};
 #[cfg(feature = "gles")]
-pub use raster::gles::{compiling, compiling_stand_ins, preparing, skip_preparing, waited_draws, layout_scale, layout_size, note_compiler_crash, panel_timing, second_window, set_drops, set_second_shows_top, set_second_stretched, set_second_window, set_stacked, set_top_crop, set_window, stacked};
+pub use raster::gles::{compiling, compiling_stand_ins, loaded_programs, preparing, skip_preparing, waited_draws, layout_scale, layout_size, note_compiler_crash, panel_timing, second_window, set_drops, set_second_shows_top, set_second_stretched, set_second_window, set_stacked, set_top_crop, set_window, stacked};
 
 /// how the GPU reaches guest memory.
 pub trait GpuMemory {
@@ -74,7 +74,7 @@ struct Twins {
     off: bool,
     seen: bool,
     /// twin_ahead's lists, kept from draw to draw rather than made for each
-    scratch: (Vec<(usize, u32)>, Vec<u32>),
+    scratch: (Vec<(usize, u32)>, Vec<u32>, Vec<u16>),
 }
 
 fn overlap(a: Span, b: Span) -> bool {
@@ -780,11 +780,11 @@ impl Gpu {
         self.pictures += 1;
         let input_width = input_dimensions & 0xFFFF;
         let input_height = input_dimensions >> 16;
-        let (input_base, output_base) = (memory.translate(input_paddr), memory.translate(output_paddr));
 
         // flag layout, from the transfer engine's register,
         //   bit 0      flip the input vertically
         //   bit 1      linear to tiled, tiled to linear without it
+        //   bit 2      crop the input's lines to the output's width
         //   bit 3      raw copy, no format conversion
         //   bit 5      keep the layout, tiled or linear on both sides
         //   bits 8-10  input color format
@@ -802,6 +802,18 @@ impl Gpu {
         // the output's size counts input pixels, a downscale shrinks it
         let copy_width = output_width.min(input_width / scale_x);
         let copy_height = output_height.min(input_height / scale_y);
+
+        // flipped and cropped, the console starts the output as many bytes
+        // later as the lines cropped off take, all but the last one. titles
+        // count on it, Tales of the Abyss hands it its framebuffers that much
+        // earlier
+        let skew = if flip_vertically && flags & (1 << 2) != 0 {
+            input_width.saturating_sub(output_dimensions & 0xFFFF) * output_height.saturating_sub(1) * output_bpp as u32
+        } else {
+            0
+        };
+        let output_paddr = output_paddr.wrapping_add(skew);
+        let (input_base, output_base) = (memory.translate(input_paddr), memory.translate(output_paddr));
 
         log::debug!(
             "display transfer: 0x{input_paddr:08X} {input_width}x{input_height} \
@@ -855,12 +867,15 @@ impl Gpu {
         let trace_pixels = std::env::var("ZAKURO_TRACE_PIXELS").is_ok();
         let mut distinct = std::collections::HashSet::new();
 
+        // the input's rows are read from the first, a flip writes them from
+        // the output's last row up
         for y in 0..copy_height {
+            let out_y = if flip_vertically { output_height - 1 - y } else { y };
             for x in 0..copy_width {
                 let dst = if output_tiled {
-                    morton(x, y, output_width, output_bpp)
+                    morton(x, out_y, output_width, output_bpp)
                 } else {
-                    (y * output_width + x) as usize * output_bpp
+                    (out_y * output_width + x) as usize * output_bpp
                 };
                 if dst + output_bpp > output.len() {
                     continue;
@@ -872,10 +887,7 @@ impl Gpu {
                 for dy in 0..scale_y {
                     for dx in 0..scale_x {
                         let src_x = x * scale_x + dx;
-                        let mut src_y = y * scale_y + dy;
-                        if flip_vertically {
-                            src_y = input_height.saturating_sub(1 + src_y);
-                        }
+                        let src_y = y * scale_y + dy;
                         let src = if input_linear {
                             (src_y * input_width + src_x) as usize * input_bpp
                         } else {
@@ -1298,10 +1310,15 @@ impl Gpu {
 
     /// the buffers the next draw goes to, when the commands up to it change
     /// nothing else: the same draw into other buffers.
-    fn twin_ahead<M: GpuMemory>(&self, memory: &M, words: &[u32], mut index: usize, draw: usize, (plain, uniform_words): &mut (Vec<(usize, u32)>, Vec<u32>)) -> Option<[Span; 2]> {
+    fn twin_ahead<M: GpuMemory>(&self, memory: &M, words: &[u32], mut index: usize, draw: usize, (plain, uniform_words, places): &mut (Vec<(usize, u32)>, Vec<u32>, Vec<u16>)) -> Option<[Span; 2]> {
         let mut buffers = (self.internal[REG_COLOR_BUFFER_ADDRESS], self.internal[REG_DEPTH_BUFFER_ADDRESS]);
         // what plain registers hold by the next draw, which must be what
-        // they hold now, a register set and set back changing nothing
+        // they hold now, a register set and set back changing nothing; where
+        // each is in plain, one past
+        places.resize(INTERNAL_REGISTER_WORDS, 0);
+        for &(register, _) in plain.iter() {
+            places[register] = 0;
+        }
         plain.clear();
         uniform_words.clear();
         let mut uniforms: Option<u32> = None;
@@ -1350,9 +1367,12 @@ impl Gpu {
                             return None;
                         }
                     }
-                    _ => match plain.iter_mut().find(|(at, _)| *at == register) {
-                        Some((_, held)) => *held = written(*held),
-                        None => plain.push((register, written(self.internal[register]))),
+                    _ => match places[register] {
+                        0 => {
+                            plain.push((register, written(self.internal[register])));
+                            places[register] = plain.len() as u16;
+                        }
+                        place => plain[place as usize - 1].1 = written(plain[place as usize - 1].1),
                     },
                 }
             }
@@ -1434,16 +1454,17 @@ impl Gpu {
         if !fast() || !self.skip_bottom || self.both_screens {
             return;
         }
-        let step = |hash: u64, word: u32| (hash.rotate_left(5) ^ word as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
-        let (blocks, rest) = words.as_chunks::<4>();
+        // two words a step
+        let step = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+        let (blocks, rest) = words.as_chunks::<8>();
         let mut lanes = [self.picture_hash, 1, 2, 3];
         for block in blocks {
-            for (lane, &word) in lanes.iter_mut().zip(block) {
-                *lane = step(*lane, word);
+            for (lane, &[low, high]) in lanes.iter_mut().zip(block.as_chunks::<2>().0) {
+                *lane = step(*lane, low as u64 | (high as u64) << 32);
             }
         }
-        let hash = lanes.into_iter().fold(0, |hash, lane| step(hash, lane as u32) ^ lane);
-        self.picture_hash = rest.iter().fold(hash, |hash, &word| step(hash, word));
+        let hash = lanes.into_iter().fold(0, step);
+        self.picture_hash = rest.iter().fold(hash, |hash, &word| step(hash, word as u64));
     }
 
     /// the screen and the buffer of it a range of memory overlaps most, of
@@ -1686,7 +1707,28 @@ impl Gpu {
         self.internal[register] = new;
         self.resources.fragment_state += (new != old && FRAGMENT[register]) as u64;
         if ACTS[register] {
-            self.act(memory, renderer, register, new);
+            // the vertex shader's registers, written the most, away from
+            // act's long prologue
+            match register.wrapping_sub(REG_VS_BLOCK) {
+                offset @ 0..=VS_BLOCK_LAST => self.configure_vertex_shader(offset, new),
+                _ => self.act(memory, renderer, register, new),
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn configure_vertex_shader(&mut self, offset: usize, new: u32) {
+        configure_shader(&mut self.vertex_shader, offset, new);
+        // the geometry shader unit takes the vertex shader's program
+        // and descriptors as well, unless the title configures it on
+        // its own.
+        let program = matches!(
+            offset,
+            SHADER_PROGRAM_INDEX..=SHADER_PROGRAM_DATA_END
+                | SHADER_DESCRIPTOR_INDEX..=SHADER_DESCRIPTOR_DATA_END
+        );
+        if program && self.internal[REG_VS_COM_MODE] & 1 == 0 {
+            configure_shader(&mut self.geometry_shader, offset, new);
         }
     }
 
@@ -1760,21 +1802,6 @@ impl Gpu {
             REG_GS_BLOCK..=REG_GS_BLOCK_END => {
                 configure_shader(&mut self.geometry_shader, register - REG_GS_BLOCK, new);
             }
-            REG_VS_BLOCK..=REG_VS_BLOCK_END => {
-                let offset = register - REG_VS_BLOCK;
-                configure_shader(&mut self.vertex_shader, offset, new);
-                // the geometry shader unit takes the vertex shader's program
-                // and descriptors as well, unless the title configures it on
-                // its own.
-                let program = matches!(
-                    offset,
-                    SHADER_PROGRAM_INDEX..=SHADER_PROGRAM_DATA_END
-                        | SHADER_DESCRIPTOR_INDEX..=SHADER_DESCRIPTOR_DATA_END
-                );
-                if program && self.internal[REG_VS_COM_MODE] & 1 == 0 {
-                    configure_shader(&mut self.geometry_shader, offset, new);
-                }
-            }
             _ => {}
         }
     }
@@ -1837,6 +1864,8 @@ const ACTS: [bool; INTERNAL_REGISTER_WORDS] = {
     }
     acts
 };
+
+const VS_BLOCK_LAST: usize = REG_VS_BLOCK_END - REG_VS_BLOCK;
 
 /// applies a write to one of a shader unit's configuration registers.
 fn configure_shader(unit: &mut shader::ShaderUnit, offset: usize, value: u32) {
@@ -2134,6 +2163,29 @@ mod tests {
         gpu.display_transfer(&mut memory, 0x100, 0x180, 4 | (2 << 16), 4 | (2 << 16), flags);
         let red_at = |i: usize| ColorFormat::Rgba8.decode(&memory.0[0x180 + i * 4..0x184 + i * 4])[0];
         assert_eq!([red_at(0), red_at(1)], [50, 100]);
+    }
+
+    /// a flipped transfer cropping its input's lines writes its output as
+    /// many bytes later as the cropped lines take but the last, the address
+    /// Tales of the Abyss gives is that far before its framebuffer.
+    #[test]
+    fn a_flipped_cropped_transfer_starts_its_output_later() {
+        let mut memory = FlatMemory(vec![0; 0x400]);
+        // a 4x2 linear RGBA8 input, its first line red, its second green
+        for x in 0..4 {
+            ColorFormat::Rgba8.encode([255, 0, 0, 255], &mut memory.0[0x100 + x * 4..0x104 + x * 4]);
+            ColorFormat::Rgba8.encode([0, 255, 0, 255], &mut memory.0[0x110 + x * 4..0x114 + x * 4]);
+        }
+        let mut gpu = Gpu::new();
+        // linear in and out, cropped to two pixels a line, flipped, RGB8 out
+        let flags = 1 | (1 << 1) | (1 << 2) | (1 << 5) | (1 << 12);
+        gpu.display_transfer(&mut memory, 0x100, 0x200, 4 | (2 << 16), 2 | (2 << 16), flags);
+        // two pixels cropped off one line before the last, three bytes each
+        let pixel = |at: usize| ColorFormat::Rgb8.decode(&memory.0[at..at + 3]);
+        let start = 0x200 + 2 * 3;
+        assert_eq!(pixel(start), [0, 255, 0, 255], "the flipped output begins with the input's last line");
+        assert_eq!(pixel(start + 2 * 3), [255, 0, 0, 255]);
+        assert_eq!(&memory.0[0x200..start], &[0; 6], "nothing before where it starts");
     }
 
     #[test]

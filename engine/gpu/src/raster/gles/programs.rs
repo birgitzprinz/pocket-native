@@ -49,6 +49,14 @@ pub fn compiling() -> usize {
     BUILDING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// the programs loaded as the driver saved them rather than built, for the
+/// start's screen to say it's loading them, not building.
+pub fn loaded_programs() -> usize {
+    LOADED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static LOADED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// the programs the start handed out: the game's list, the vertex list's
 /// and the stand-ins.
 pub(super) static PREPARING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -195,15 +203,28 @@ pub unsafe fn note_compiler_crash(log: libc::c_int) {
     }
 }
 
+/// the GPU and its driver as GL names them, set when drawing starts.
+pub(super) static RENDERER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 /// how many threads compile programs, ZAKURO_COMPILERS, 1 to 4: more build
 /// a first run's programs sooner on a driver that takes them at once, which
-/// not all do, the RX6H's Mali crashing with two. Three on Android, where
-/// the RG DS's Mali-G52 built its stand-ins in 15 s rather than 36 with
-/// them, one elsewhere.
+/// not all do. One with the older Malis on Linux, the RX6H's having crashed
+/// with two, and on four cores; more with more cores, and at least three on
+/// Android, where the RG DS's Mali-G52 built its stand-ins in 15 s rather
+/// than 36 with them.
 pub(super) fn compilers() -> usize {
     static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *COUNT.get_or_init(|| {
-        let default = if cfg!(target_os = "android") { 3 } else { 1 };
+        let renderer = RENDERER.get().map_or("", String::as_str);
+        let bifrost = ["Mali-G31", "Mali-G51", "Mali-G52", "Mali-G57", "Mali-G71", "Mali-G72", "Mali-G76"].iter().any(|mali| renderer.contains(mali));
+        // a thread for every two cores past the two the game and drawing keep
+        // busy
+        let spare = std::thread::available_parallelism().map_or(1, |cores| cores.get()).saturating_sub(2) / 2;
+        let default = match () {
+            _ if cfg!(target_os = "android") => spare.clamp(3, 4),
+            _ if bifrost => 1,
+            _ => spare.clamp(1, 4),
+        };
         let count = std::env::var("ZAKURO_COMPILERS").ok().and_then(|value| value.parse().ok()).unwrap_or(default).clamp(1, 4);
         if count > 1 {
             log::info!("{count} threads compiling programs, at once (ZAKURO_COMPILERS)");
@@ -332,6 +353,9 @@ pub(super) fn stage_program(gl: &glow::Context, stage: u32, source: &str) -> Res
             gl.program_binary(program, &glow::ProgramBinary { buffer: bytes[4..].to_vec(), format });
             gl.get_program_link_status(program)
         });
+        if loaded {
+            LOADED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if !loaded {
             let (shader, kept) = match compiled_shader(stage, source) {
                 Some(shader) => (shader, true),
@@ -406,11 +430,20 @@ pub(super) fn build_separable(gl: &glow::Context, vertex: &str, fragment: &str) 
     } else {
         vertex.to_owned()
     };
-    let stages = (stage_program(gl, glow::VERTEX_SHADER, &vertex)?, stage_program(gl, glow::FRAGMENT_SHADER, fragment)?);
-    // SAFETY: the context is current on this thread
-    let token = unsafe { gl.create_program()? };
-    SEPARATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert_with(Default::default).insert((SHARE_GROUP.get(), token), stages);
-    Ok(token)
+    let keys = [(SHARE_GROUP.get(), glow::VERTEX_SHADER, fnv(&[vertex.as_str()])), (SHARE_GROUP.get(), glow::FRAGMENT_SHADER, fnv(&[fragment]))];
+    for _ in 0..3 {
+        let stages = (stage_program(gl, glow::VERTEX_SHADER, &vertex)?, stage_program(gl, glow::FRAGMENT_SHADER, fragment)?);
+        // a stage whose last program the GL thread let go of meanwhile went
+        // with it, and is loaded again
+        let kept = STAGE_PROGRAMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if kept.as_ref().is_some_and(|kept| kept.get(&keys[0]) == Some(&stages.0) && kept.get(&keys[1]) == Some(&stages.1)) {
+            // SAFETY: the context is current on this thread
+            let token = unsafe { gl.create_program()? };
+            SEPARATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert_with(Default::default).insert((SHARE_GROUP.get(), token), stages);
+            return Ok(token);
+        }
+    }
+    Err("a shader stage kept being let go while its program was put together".to_owned())
 }
 
 /// makes a program current to draw with: a linked one as it is, a separable
@@ -443,9 +476,28 @@ pub(super) fn bind_program(gl: &glow::Context, program: glow::Program) {
 }
 
 /// deletes a program a draw used, a separable one's stand-in and pipeline,
-/// its stages kept for others.
+/// and its stages once no other program has them: kept, they held the
+/// driver's memory for good, as the linked programs let go of do not.
 pub(super) fn delete_program(gl: &glow::Context, program: glow::Program) {
-    let separate = SEPARATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_mut().and_then(|separate| separate.remove(&(SHARE_GROUP.get(), program))).is_some();
+    let group = SHARE_GROUP.get();
+    let mut gone = Vec::new();
+    let separate = {
+        // the stages first, then the programs, as build_separable takes them
+        let mut stages = STAGE_PROGRAMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut separate = SEPARATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let removed = separate.as_mut().and_then(|separate| separate.remove(&(group, program)));
+        if let (Some((vertex, fragment)), Some(stages)) = (removed, stages.as_mut()) {
+            for stage in [vertex, fragment] {
+                let used = separate.as_ref().is_some_and(|separate| separate.iter().any(|(&(at, _), &(v, f))| at == group && (v == stage || f == stage)));
+                let before = stages.len();
+                stages.retain(|&(at, _, _), &mut kept| used || at != group || kept != stage);
+                if stages.len() < before {
+                    gone.push(stage);
+                }
+            }
+        }
+        removed.is_some()
+    };
     // SAFETY: on the GL thread, after every draw that used it
     unsafe {
         if separate {
@@ -455,6 +507,9 @@ pub(super) fn delete_program(gl: &glow::Context, program: glow::Program) {
             }
         }
         gl.delete_program(program);
+        for stage in gone {
+            gl.delete_program(stage);
+        }
     }
 }
 
@@ -588,7 +643,7 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
     // one the driver turned down before isn't built again, the driver's own
     // version in the saved copy's name
     let refused = cached.map(|path| path.with_extension("refused"));
-    if refused.as_deref().is_some_and(std::path::Path::exists) {
+    if refused.as_deref().and_then(|path| std::fs::read_to_string(path).ok()).is_some_and(|why| !unexplained(&why)) {
         return Err(REFUSED.to_owned());
     }
     let _compiling = compiler_lock();
@@ -602,6 +657,9 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
             gl.program_binary(program, &glow::ProgramBinary { buffer: bytes[4..].to_vec(), format });
             gl.get_program_link_status(program)
         });
+        if loaded {
+            LOADED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let waited = started.elapsed();
         if !loaded {
             let mut stages = [std::time::Duration::ZERO; 3];
@@ -657,6 +715,22 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
             if !linked {
                 let error = format!("could not link a program, {}", gl.get_program_info_log(program));
                 gl.delete_program(program);
+                // no reason given, as Adreno 735's driver does in bursts
+                // (#108): once more from a new program and both stages
+                // compiled again, the kept ones let go
+                if unexplained(&error) && (cached.is_some() || shaders.iter().any(|&(_, kept)| kept)) {
+                    SHADERS.with(|kept| {
+                        for (stage, source) in sources {
+                            if let Some(shader) = kept.borrow_mut().remove(&(stage, fnv(&[source]))) {
+                                gl.delete_shader(shader);
+                            }
+                        }
+                    });
+                    drop(_compiling);
+                    let again = build_program(gl, vertex, fragment, None);
+                    log::warn!("a program the driver turned down with no reason, from fresh stages: {}", if again.is_ok() { "linked" } else { "turned down again" });
+                    return again;
+                }
                 refuse(refused.as_deref(), &error);
                 return Err(error);
             }
@@ -678,11 +752,16 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
 }
 
 /// remembers a program the driver turned down, so that the next starts
-/// don't build it again, unless it was short of memory, which may pass.
+/// don't build it again, unless it was short of memory, which may pass, or
+/// gave no reason, as Mali r13p0 does when short of memory.
 fn refuse(path: Option<&std::path::Path>, error: &str) {
-    if let Some(path) = path.filter(|_| !error.to_lowercase().contains("memory")) {
+    if let Some(path) = path.filter(|_| !error.to_lowercase().contains("memory") && !unexplained(error)) {
         let _ = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(path, error));
     }
+}
+
+fn unexplained(error: &str) -> bool {
+    error.split_once(", ").is_some_and(|(_, why)| why.trim().is_empty())
 }
 
 /// a program for the compiler thread to make.

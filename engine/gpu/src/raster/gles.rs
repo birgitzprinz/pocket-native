@@ -23,7 +23,7 @@ use crate::proctex;
 
 use crate::registers::*;
 use crate::shader::glsl::{self, SEMANTICS};
-use crate::shader::{ShaderUnit, DESCRIPTOR_SIZE, INPUT_REGISTERS, PROGRAM_SIZE};
+use crate::shader::{ShaderUnit, DESCRIPTOR_SIZE, FLOAT_UNIFORMS, INPUT_REGISTERS, PROGRAM_SIZE};
 use crate::{GpuMemory, Picture, ScreenRef};
 
 mod between;
@@ -37,7 +37,7 @@ use prepare::Precache;
 use programs::*;
 use sources::*;
 pub use display::{layout_scale, layout_size, panel_timing, second_window, set_second_shows_top, set_second_stretched, set_second_window, set_stacked, set_top_crop, set_window, stacked};
-pub use programs::{compiling, compiling_stand_ins, note_compiler_crash, preparing, skip_preparing, waited_draws};
+pub use programs::{compiling, compiling_stand_ins, loaded_programs, note_compiler_crash, preparing, skip_preparing, waited_draws};
 pub(crate) use programs::{COMPILING, WAITED};
 
 const VERTEX_SIZE: usize = 24 * 4;
@@ -138,6 +138,23 @@ static VERSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 /// words as their bytes, which is how the GPU reads them on a little-endian
 /// host.
+/// what tells a draw's uniforms from the last one's on the GL thread, worked
+/// out on the GPU's: comparing them whole there took 3.5% of the GL thread,
+/// which the R36S's waits on.
+fn words_hash(words: &[u32]) -> u64 {
+    // four lanes, whose multiplies overlap where one chain waited on each
+    let step = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    let (blocks, rest) = words.as_chunks::<8>();
+    let mut lanes = [words.len() as u64, 1, 2, 3];
+    for block in blocks {
+        for (lane, &[low, high]) in lanes.iter_mut().zip(block.as_chunks::<2>().0) {
+            *lane = step(*lane, low as u64 | (high as u64) << 32);
+        }
+    }
+    let hash = lanes.into_iter().fold(0, step);
+    rest.iter().fold(hash, |hash, &word| step(hash, word as u64))
+}
+
 fn word_bytes(words: &[u32]) -> &[u8] {
     // SAFETY: the words' own bytes
     unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), words.len() * 4) }
@@ -194,8 +211,8 @@ fn crop(image: Arc<Vec<u8>>, screen: ScreenRef) -> Arc<Vec<u8>> {
     Arc::new(out)
 }
 
-const TIMED: [&str; 21] = ["display_transfer", "picture", "upload", "clear", "read_depth", "write_back", "texture", "upload_tables", "draw", "draw_gl", "surface_rows", "filled", "depth_pass", "stencil_pass", "depth_read", "gpu_pending", "shading_bytes", "push", "gl_draw", "uniform_words", "gl_wait"];
-static TIMES: [std::sync::atomic::AtomicU64; 42] = [const { std::sync::atomic::AtomicU64::new(0) }; 42];
+const TIMED: [&str; 23] = ["display_transfer", "picture", "upload", "clear", "read_depth", "write_back", "texture", "upload_tables", "draw", "draw_gl", "surface_rows", "filled", "depth_pass", "stencil_pass", "depth_read", "gpu_pending", "shading_bytes", "push", "gl_draw", "uniform_words", "gl_wait", "respec_fetched", "respec_resident"];
+static TIMES: [std::sync::atomic::AtomicU64; 46] = [const { std::sync::atomic::AtomicU64::new(0) }; 46];
 
 struct Timed(usize, std::time::Instant);
 
@@ -470,10 +487,41 @@ struct Cached {
     cull: Option<u32>,
     vertex_array: Option<glow::VertexArray>,
     stride: Option<usize>,
+    /// the shaded vertex array's slots switched on, one bit each.
+    enabled: Option<u16>,
+    /// each slot's constant, as bits, which a slot switched on loses.
+    constants: [Option<[u32; 4]>; 16],
     /// the resident arrays the shaded vertex array reads and how.
     resident: Option<(Vec<usize>, Vec<(usize, Attribute)>)>,
-    uniforms: Vec<u32>,
-    shading: Vec<u32>,
+    uniforms: Option<u64>,
+    shading: Option<u64>,
+}
+
+/// switches the shaded vertex array's slots in `want` on and the rest off,
+/// calling GL only for those that change.
+///
+/// SAFETY: on the GL thread with the shaded vertex array bound
+unsafe fn enable_slots(gl: &glow::Context, enabled: &mut Option<u16>, want: u16) {
+    let changed = enabled.map_or(u16::MAX, |was| was ^ want);
+    for slot in (0..16).filter(|slot| changed & 1 << slot != 0) {
+        if want & 1 << slot != 0 {
+            gl.enable_vertex_attrib_array(slot);
+        } else {
+            gl.disable_vertex_attrib_array(slot);
+        }
+    }
+    *enabled = Some(want);
+}
+
+/// sets a slot's constant unless it holds it already.
+///
+/// SAFETY: on the GL thread
+unsafe fn constant(gl: &glow::Context, held: &mut [Option<[u32; 4]>; 16], slot: u32, value: [f32; 4]) {
+    let bits = Some(value.map(f32::to_bits));
+    if held[slot as usize] != bits {
+        gl.vertex_attrib_4_f32(slot, value[0], value[1], value[2], value[3]);
+        held[slot as usize] = bits;
+    }
 }
 
 struct Ring {
@@ -511,7 +559,7 @@ impl Ring {
                 if !base.is_null() {
                     return Ok(Ring { buffer, size, offset: 0, align, laps: 0, mapped: Some((base, Default::default())) });
                 }
-                log::warn!("could not map a buffer for good, GL error {:#x}, written through GL instead", gl.get_error());
+                log::warn!("could not map a buffer for good, GL error {:#x}, written through GL instead: target {target:#x}, {} KiB", gl.get_error(), size >> 10);
                 gl.delete_buffer(buffer);
                 buffer = gl.create_buffer()?;
                 gl.bind_buffer(target, Some(buffer));
@@ -555,7 +603,11 @@ impl Ring {
                         gl.delete_sync(fence);
                     }
                 }
-                gl.bind_buffer(target, Some(self.buffer));
+                // a uniform ring is bound by range after each push, the bind
+                // only for what reads the buffer bound: pointers, indices
+                if target != glow::UNIFORM_BUFFER {
+                    gl.bind_buffer(target, Some(self.buffer));
+                }
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(at), bytes.len());
             }
             self.offset = at + bytes.len();
@@ -597,10 +649,19 @@ struct Texture {
     used: u64,
 }
 
-#[derive(PartialEq)]
 enum Attribute {
     Constant([f32; 4]),
     Array { offset: usize, ty: u32, count: u32, stride: u32 },
+}
+
+impl PartialEq for Attribute {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Attribute::Constant(a), Attribute::Constant(b)) => a.map(f32::to_bits) == b.map(f32::to_bits),
+            (Attribute::Array { offset: a, ty: b, count: c, stride: d }, Attribute::Array { offset: e, ty: f, count: g, stride: h }) => (a, b, c, d) == (e, f, g, h),
+            _ => false,
+        }
+    }
 }
 
 enum Attributes {
@@ -608,7 +669,7 @@ enum Attributes {
     Fetched { bytes: Vec<u8>, slots: Vec<Attribute> },
     /// in fast mode, arrays kept in buffers of their own on the GPU while
     /// the mesh cache keeps them, an offset of a slot is into its array.
-    Resident { arrays: Vec<Arc<[u8]>>, slots: Vec<(usize, Attribute)> },
+    Resident { arrays: Vec<Arc<[u8]>>, slots: Vec<(usize, Attribute)>, streamed: u32 },
 }
 
 /// the vertex arrays of meshes the scenery draws every frame, each in a
@@ -620,9 +681,22 @@ struct Resident {
     draws: u64,
 }
 
+/// the most an array rewritten each frame takes through the ring, a bigger
+/// one getting a buffer of its own.
+const STREAMED_BYTES: usize = 512 << 10;
+
 /// how many bytes of arrays stay on the GPU before the oldest go, each
 /// counted in whole pages.
 const RESIDENT_BYTES: usize = 64 << 20;
+
+/// the memory left, MemAvailable, and below how much of it what can be made
+/// again goes: a fifth of the memory, 128 to 256 MiB. an RG DS Plus slowed to
+/// 1 fps at 170 MiB left, before the system killed Ocarina of Time 3D.
+fn memory_available_mib() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let field = |name: &str| text.lines().find_map(|line| line.strip_prefix(name)?.split_whitespace().next()?.parse::<u64>().ok()).map(|kib| kib >> 10);
+    Some((field("MemAvailable:")?, (field("MemTotal:")? / 5).clamp(128, 256)))
+}
 
 /// how many arrays stay on the GPU before the oldest go, whatever their
 /// size: each is a buffer the driver keeps pages and bookkeeping for, and
@@ -636,6 +710,17 @@ fn resident_cost(len: usize) -> usize {
 }
 
 impl Resident {
+    /// A cached VAO still reads these buffers in this draw, even when no
+    /// attribute pointer changes. Protect them before allocating indices.
+    /// A missing entry forces the caller to rebuild instead of trusting it.
+    fn touch(&mut self, array: &Arc<[u8]>) -> bool {
+        let key = (Arc::as_ptr(array) as *const u8 as usize, array.len());
+        match self.buffers.get_mut(&key) {
+            Some((_, _, used)) => { *used = self.draws; true }
+            None => false,
+        }
+    }
+
     fn buffer(&mut self, gl: &glow::Context, array: &Arc<[u8]>) -> Result<glow::Buffer, String> {
         let key = (Arc::as_ptr(array) as *const u8 as usize, array.len());
         let draws = self.draws;
@@ -697,6 +782,36 @@ impl<T> Pool<T> {
     }
 }
 
+/// word buffers both threads read, handed back as Pool's are by whichever
+/// lets go of one last.
+struct Shared(std::sync::Mutex<Vec<Arc<[u32]>>>);
+
+impl Shared {
+    fn copy(&self, words: &[u32]) -> Arc<[u32]> {
+        let kept = {
+            let mut pool = self.0.lock().unwrap();
+            pool.iter().rposition(|kept| kept.len() == words.len()).map(|at| pool.swap_remove(at))
+        };
+        match kept {
+            Some(mut kept) => {
+                Arc::get_mut(&mut kept).expect("held by the pool alone").copy_from_slice(words);
+                kept
+            }
+            None => Arc::from(words),
+        }
+    }
+
+    fn give(&self, mut words: Arc<[u32]>) {
+        if Arc::get_mut(&mut words).is_some() {
+            let mut pool = self.0.lock().unwrap();
+            if pool.len() < 64 {
+                pool.push(words);
+            }
+        }
+    }
+}
+
+static SHARED: Shared = Shared(std::sync::Mutex::new(Vec::new()));
 static WORDS: Pool<u32> = Pool::new();
 static BYTES: Pool<u8> = Pool::new();
 static ARRAYS: Pool<Arc<[u8]>> = Pool::new();
@@ -704,7 +819,7 @@ static SLOTS: Pool<(usize, Attribute)> = Pool::new();
 
 enum Submit {
     Triangles { viewport: [i32; 4], vertices: Vec<u8>, count: i32 },
-    Shaded { viewport: [i32; 4], cull: u32, uniforms: Vec<u32>, attributes: Attributes, indices: Vec<u8>, count: i32, range: (u32, u32), resident_indices: Option<Arc<[u8]>> },
+    Shaded { viewport: [i32; 4], cull: u32, uniforms: Arc<[u32]>, uniforms_hash: u64, attributes: Attributes, indices: Vec<u8>, count: i32, range: (u32, u32), resident_indices: Option<Arc<[u8]>> },
 }
 
 struct DrawJob {
@@ -721,7 +836,8 @@ struct DrawJob {
     stencil: Option<(u32, u32, bool)>,
     /// the units' textures, then ETC1A4's alphas.
     bound: [(glow::Texture, Option<glow::Sampler>); 6],
-    uniforms: Vec<u32>,
+    uniforms: Arc<[u32]>,
+    uniforms_hash: u64,
     vertex_array: glow::VertexArray,
     shaded_array: glow::VertexArray,
     geometry: Submit,
@@ -792,7 +908,7 @@ impl DrawJob {
                 // what only draws set stays: the uniform blocks and tables
                 // they bound and the shaded vertex array's attributes
                 let old = std::mem::take(&mut local.cache);
-                local.cache = Cached { uniforms: old.uniforms, shading: old.shading, tables_bound: old.tables_bound, stride: old.stride, resident: old.resident, ..Cached::default() };
+                local.cache = Cached { uniforms: old.uniforms, shading: old.shading, tables_bound: old.tables_bound, stride: old.stride, enabled: old.enabled, constants: old.constants, resident: old.resident, ..Cached::default() };
                 if cleared {
                     local.cache.framebuffer = Some(self.framebuffer);
                 }
@@ -885,13 +1001,12 @@ impl DrawJob {
                     }
                     cache.units[unit] = Some((texture, sampler));
                 }
-                if cache.uniforms != self.uniforms {
+                if cache.uniforms != Some(self.uniforms_hash) {
                     let offset = local.uniforms.push(&gl, glow::UNIFORM_BUFFER, word_bytes(&self.uniforms))?;
                     gl.bind_buffer_range(glow::UNIFORM_BUFFER, 3, Some(local.uniforms.buffer), offset as i32, self.uniforms.len() as i32 * 4);
-                    WORDS.give(std::mem::replace(&mut local.cache.uniforms, self.uniforms));
-                } else {
-                    WORDS.give(self.uniforms);
+                    local.cache.uniforms = Some(self.uniforms_hash);
                 }
+                SHARED.give(self.uniforms);
                 if let Some(at) = local.tables_at.filter(|&at| local.cache.tables_bound != Some(at)) {
                     gl.bind_buffer_range(glow::SHADER_STORAGE_BUFFER, 4, Some(local.tables.buffer), at as i32, TABLES_SIZE as i32);
                     local.cache.tables_bound = Some(at);
@@ -915,7 +1030,7 @@ impl DrawJob {
                         BYTES.give(vertices);
                         gl.draw_arrays(glow::TRIANGLES, (offset / VERTEX_SIZE) as i32, count);
                     }
-                    Submit::Shaded { viewport, cull, uniforms, attributes, indices, count, range, resident_indices } => {
+                    Submit::Shaded { viewport, cull, uniforms, uniforms_hash, attributes, indices, count, range, resident_indices } => {
                         if cache.viewport != Some(viewport) {
                             gl.viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
                             cache.viewport = Some(viewport);
@@ -933,13 +1048,12 @@ impl DrawJob {
                             }
                             cache.cull = Some(cull);
                         }
-                        if cache.shading != uniforms {
+                        if cache.shading != Some(uniforms_hash) {
                             let offset = local.shading.push(&gl, glow::UNIFORM_BUFFER, word_bytes(&uniforms))?;
                             gl.bind_buffer_range(glow::UNIFORM_BUFFER, 6, Some(local.shading.buffer), offset as i32, uniforms.len() as i32 * 4);
-                            WORDS.give(std::mem::replace(&mut local.cache.shading, uniforms));
-                        } else {
-                            WORDS.give(uniforms);
+                            local.cache.shading = Some(uniforms_hash);
                         }
+                        SHARED.give(uniforms);
                         let cache = &mut local.cache;
                         if cache.vertex_array != Some(self.shaded_array) {
                             gl.bind_vertex_array(Some(self.shaded_array));
@@ -947,55 +1061,69 @@ impl DrawJob {
                         }
                         let base_vertex = match attributes {
                             Attributes::Fetched { bytes, slots } => {
+                                let _respec = timed(21);
                                 let at = local.inputs.push_aligned(&gl, glow::ARRAY_BUFFER, &bytes, 16)?;
                                 BYTES.give(bytes);
+                                let want = slots.iter().enumerate().fold(0u16, |want, (slot, attribute)| want | (matches!(attribute, Attribute::Array { .. }) as u16) << slot);
+                                enable_slots(&gl, &mut local.cache.enabled, want);
                                 for (slot, attribute) in slots.iter().enumerate() {
                                     let slot = slot as u32;
                                     match *attribute {
                                         Attribute::Array { offset, ty, count, stride } => {
                                             let kind = [glow::BYTE, glow::UNSIGNED_BYTE, glow::SHORT, glow::FLOAT][(ty & 3) as usize];
-                                            gl.enable_vertex_attrib_array(slot);
                                             gl.vertex_attrib_pointer_f32(slot, count as i32, kind, false, stride as i32, (at + offset) as i32);
+                                            local.cache.constants[slot as usize] = None;
                                         }
-                                        Attribute::Constant(value) => {
-                                            gl.disable_vertex_attrib_array(slot);
-                                            gl.vertex_attrib_4_f32(slot, value[0], value[1], value[2], value[3]);
-                                        }
+                                        Attribute::Constant(value) => constant(&gl, &mut local.cache.constants, slot, value),
                                     }
-                                }
-                                for slot in slots.len() as u32..16 {
-                                    gl.disable_vertex_attrib_array(slot);
                                 }
                                 (local.cache.stride, local.cache.resident) = (None, None);
                                 0
                             }
-                            Attributes::Resident { arrays, slots } => {
+                            Attributes::Resident { arrays, slots, streamed } => {
                                 local.resident.draws += 1;
                                 // the draw before's arrays read the same way,
                                 // the vertex array still has them
-                                let key: Vec<usize> = arrays.iter().map(|array| Arc::as_ptr(array) as *const u8 as usize).collect();
-                                if !local.cache.resident.as_ref().is_some_and(|(last, read)| *last == key && *read == slots) {
-                                    let buffers = arrays.iter().map(|array| local.resident.buffer(&gl, array)).collect::<Result<Vec<_>, String>>()?;
+                                let at = |array: &Arc<[u8]>| Arc::as_ptr(array) as *const u8 as usize;
+                                let same = streamed == 0 && local.cache.resident.as_ref().is_some_and(|(last, read)| last.len() == arrays.len() && last.iter().zip(&arrays).all(|(&last, array)| last == at(array)) && *read == slots)
+                                    && arrays.iter().all(|array| local.resident.touch(array));
+                                if !same {
+                                    let key: Vec<usize> = arrays.iter().map(at).collect();
+                                    let _respec = timed(22);
+                                    // an array rewritten each frame goes through the ring
+                                    // rather than into a buffer of its own made each frame
+                                    let mut buffers = Vec::with_capacity(arrays.len());
+                                    for (index, array) in arrays.iter().enumerate() {
+                                        buffers.push(match streamed & 1 << index {
+                                            0 => (local.resident.buffer(&gl, array)?, 0),
+                                            _ => (local.inputs.buffer, local.inputs.push_aligned(&gl, glow::ARRAY_BUFFER, array, 16)?),
+                                        });
+                                    }
+                                    let want = slots.iter().enumerate().fold(0u16, |want, (slot, (_, attribute))| want | (matches!(attribute, Attribute::Array { .. }) as u16) << slot);
+                                    enable_slots(&gl, &mut local.cache.enabled, want);
+                                    let mut bound = None;
                                     for (slot, (array, attribute)) in slots.iter().enumerate() {
                                         let slot = slot as u32;
                                         match *attribute {
                                             Attribute::Array { offset, ty, count, stride } => {
                                                 let kind = [glow::BYTE, glow::UNSIGNED_BYTE, glow::SHORT, glow::FLOAT][(ty & 3) as usize];
-                                                gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffers[*array]));
-                                                gl.enable_vertex_attrib_array(slot);
-                                                gl.vertex_attrib_pointer_f32(slot, count as i32, kind, false, stride as i32, offset as i32);
+                                                let (buffer, base) = buffers[*array];
+                                                if bound != Some(buffer) {
+                                                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
+                                                    bound = Some(buffer);
+                                                }
+                                                gl.vertex_attrib_pointer_f32(slot, count as i32, kind, false, stride as i32, (base + offset) as i32);
+                                                local.cache.constants[slot as usize] = None;
                                             }
-                                            Attribute::Constant(value) => {
-                                                gl.disable_vertex_attrib_array(slot);
-                                                gl.vertex_attrib_4_f32(slot, value[0], value[1], value[2], value[3]);
-                                            }
+                                            Attribute::Constant(value) => constant(&gl, &mut local.cache.constants, slot, value),
                                         }
                                     }
-                                    for slot in slots.len() as u32..16 {
-                                        gl.disable_vertex_attrib_array(slot);
-                                    }
                                     local.cache.stride = None;
-                                    if let Some((_, old)) = local.cache.resident.replace((key, slots)) {
+                                    let (kept, given) = match streamed {
+                                        0 => (Some((key, slots)), None),
+                                        _ => (None, Some(slots)),
+                                    };
+                                    for old in std::mem::replace(&mut local.cache.resident, kept).map(|(_, old)| old).into_iter().chain(given) {
                                         SLOTS.give(old);
                                     }
                                 } else {
@@ -1010,13 +1138,10 @@ impl DrawJob {
                                 BYTES.give(bytes);
                                 local.cache.resident = None;
                                 if local.cache.stride != Some(stride) {
-                                    for slot in 0..16u32 {
-                                        if (slot as usize) < stride {
-                                            gl.enable_vertex_attrib_array(slot);
-                                            gl.vertex_attrib_pointer_f32(slot, 4, glow::FLOAT, false, (stride * 16) as i32, (slot as usize * 16) as i32);
-                                        } else {
-                                            gl.disable_vertex_attrib_array(slot);
-                                        }
+                                    enable_slots(&gl, &mut local.cache.enabled, (1u32 << stride.min(16)).wrapping_sub(1) as u16);
+                                    for slot in 0..stride.min(16) as u32 {
+                                        gl.vertex_attrib_pointer_f32(slot, 4, glow::FLOAT, false, (stride * 16) as i32, (slot as usize * 16) as i32);
+                                        local.cache.constants[slot as usize] = None;
                                     }
                                     local.cache.stride = Some(stride);
                                 }
@@ -1107,6 +1232,8 @@ struct Copies {
 struct Hidden {
     query: Option<(glow::Query, u64)>,
     until: u64,
+    /// when a query found it off screen
+    hidden_at: Option<std::time::Instant>,
     /// found on screen, drawn without a query until then
     next: u64,
 }
@@ -1114,8 +1241,15 @@ struct Hidden {
 /// heavy draws left out and heavy draws looked at, for ZAKURO_GLES_TIMES.
 static CULLED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// pictures a mesh found off screen is left out for, two or three frames.
+/// pictures a mesh found off screen is left out for, two or three frames,
+/// and no longer than this: a game that shows fewer pictures a frame would
+/// leave it out for a fifth of a second, and its coming back into view late
+/// shows as popping in
 const HIDDEN_PICTURES: u64 = 8;
+const HIDDEN_TIME: std::time::Duration = std::time::Duration::from_millis(50);
+/// pictures one found off screen and then on it is drawn without a query: a
+/// mesh going in and out of view, a part of a model turning, flickers
+const BACK_PICTURES: u64 = 32;
 /// pictures one found on screen is drawn without a query: each query costs a
 /// tiled GPU's driver work, and what is on screen mostly stays there
 const SEEN_PICTURES: u64 = 4;
@@ -1156,16 +1290,16 @@ impl Occlusion {
             if let Some((query, tried)) = mesh.query {
                 if picture > tried && gl.get_query_parameter_u32(query, glow::QUERY_RESULT_AVAILABLE) != 0 {
                     if gl.get_query_parameter_u32(query, glow::QUERY_RESULT) == 0 {
-                        mesh.until = tried + HIDDEN_PICTURES;
+                        (mesh.until, mesh.hidden_at) = (tried + HIDDEN_PICTURES, Some(std::time::Instant::now()));
                     } else {
-                        mesh.next = picture + SEEN_PICTURES;
+                        mesh.next = picture + if mesh.hidden_at.take().is_some() { BACK_PICTURES } else { SEEN_PICTURES };
                     }
                     free.push(query);
                     mesh.query = None;
                 }
             }
             CULLED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if picture < mesh.until {
+            if picture < mesh.until && mesh.hidden_at.is_some_and(|at| at.elapsed() < HIDDEN_TIME) {
                 CULLED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return (false, None);
             }
@@ -1371,6 +1505,208 @@ enum Held {
 /// the lists of draws sent over, handed back empty to be filled again.
 static DRAWN: Pool<Held> = Pool::new();
 
+/// whether a draw can go in with the one before as one: alike in all but
+/// their meshes, whose arrays are read the same way. Mario Kart 7 draws
+/// nearly half its draws so, runs of tiny meshes, and each draw costs the
+/// R36S's driver some 55 us however small.
+fn mergeable(a: &DrawJob, b: &DrawJob) -> bool {
+    let (
+        Submit::Shaded { viewport, cull, uniforms_hash, attributes: Attributes::Resident { arrays, slots, streamed: 0 }, count, .. },
+        Submit::Shaded { viewport: other_viewport, cull: other_cull, uniforms_hash: other_hash, attributes: Attributes::Resident { arrays: other_arrays, slots: other_slots, streamed: 0 }, count: other_count, .. },
+    ) = (&a.geometry, &b.geometry)
+    else {
+        return false;
+    };
+    a.occlusion.is_none()
+        && b.occlusion.is_none()
+        && b.tables.is_none()
+        && *count > 0
+        && *other_count > 0
+        && (a.framebuffer, a.program, a.depth_range.0.to_bits(), a.depth_range.1.to_bits(), a.scissor, a.color_mask, a.blend, a.depth, a.depth_mask, a.stencil)
+            == (b.framebuffer, b.program, b.depth_range.0.to_bits(), b.depth_range.1.to_bits(), b.scissor, b.color_mask, b.blend, b.depth, b.depth_mask, b.stencil)
+        && (a.bound, a.vertex_array, a.shaded_array, a.targets, a.sources) == (b.bound, b.vertex_array, b.shaded_array, b.targets, b.sources)
+        && (viewport, cull) == (other_viewport, other_cull)
+        // the uniforms by their hashes alone, as the GL thread takes them
+        && a.uniforms_hash == b.uniforms_hash
+        && uniforms_hash == other_hash
+        && arrays.len() == other_arrays.len()
+        && slots == other_slots
+}
+
+/// runs of draws alike made one on Arm's Mali driver, which takes the
+/// longest over each draw (Mario Kart 7 on the R36S +23-36% in a race); on
+/// the S25 it gained nothing, a draw costing Adreno little, and Panfrost's
+/// is untried. ZAKURO_MERGE_DRAWS=1 or 0 to choose.
+fn merging() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("ZAKURO_MERGE_DRAWS").as_deref() {
+            Ok("0") => false,
+            Ok(_) => true,
+            Err(_) => programs::RENDERER.get().is_some_and(|renderer| renderer.contains("Mali") && !renderer.contains("Mesa") && !renderer.contains("Panfrost")),
+        };
+        if on {
+            log::info!("switch: draws alike merged into one, ZAKURO_MERGE_DRAWS");
+        }
+        on
+    })
+}
+
+/// the most a run of merged draws copies, arrays and indices: Mario Kart 7's
+/// runs take 3 KB a mesh.
+const MERGED_BYTES: usize = 128 << 10;
+
+/// each array's stride, from the slots that read it, when every slot's
+/// value lies inside its vertex: then a mesh's vertices can follow another's
+/// in a copy of the array.
+fn array_strides(slots: &[(usize, Attribute)], arrays: usize) -> Option<Vec<usize>> {
+    let mut strides = vec![0; arrays];
+    for (array, attribute) in slots {
+        if let Attribute::Array { offset, ty, count, stride } = *attribute {
+            let size = [1, 1, 2, 4][(ty & 3) as usize] * count as usize;
+            if stride == 0 || offset + size > stride as usize || (strides[*array] != 0 && strides[*array] != stride as usize) {
+                return None;
+            }
+            strides[*array] = stride as usize;
+        }
+    }
+    Some(strides)
+}
+
+/// the runs of mergeable draws in a list made one draw each: the meshes'
+/// arrays copied one after another, each array's copies in a block of its
+/// own, and every mesh's indices moved past the vertices before it.
+fn merge_runs(held: &mut Vec<Held>) {
+    if merging() {
+        merge_alike(held);
+    }
+}
+
+fn merge_alike(held: &mut Vec<Held>) {
+    let mut at = 0;
+    while at < held.len() {
+        let Some(Held::Draw(first, gl)) = held.get(at) else {
+            at += 1;
+            continue;
+        };
+        if !matches!(held.get(at + 1), Some(Held::Draw(next, _)) if mergeable(first, next)) {
+            at += 1;
+            continue;
+        }
+        let (gl, strides) = match &first.geometry {
+            Submit::Shaded { attributes: Attributes::Resident { arrays, slots, .. }, .. } => (*gl, array_strides(slots, arrays.len())),
+            _ => (*gl, None),
+        };
+        let Some(strides) = strides else {
+            at += 1;
+            continue;
+        };
+        // what a mesh adds to the copy, which stays small: the rings take a
+        // quarter of themselves at most, and a big mesh is better left in
+        // its buffer on the GPU than copied every frame
+        let size = |job: &DrawJob| match &job.geometry {
+            Submit::Shaded { count, range, .. } => (range.1 as usize + 1) * strides.iter().sum::<usize>() + *count as usize * 4,
+            _ => usize::MAX,
+        };
+        let mut total = size(first);
+        let mut end = at + 1;
+        while let (Some(Held::Draw(first, _)), Some(Held::Draw(next, _))) = (held.get(at), held.get(end)) {
+            total = total.saturating_add(size(next));
+            if total > MERGED_BYTES || !mergeable(first, next) {
+                break;
+            }
+            end += 1;
+        }
+        if end - at >= 2 {
+            let run: Vec<DrawJob> = held
+                .drain(at..end)
+                .filter_map(|held| match held {
+                    Held::Draw(job, _) => Some(job),
+                    Held::Job(_) => None,
+                })
+                .collect();
+            held.insert(at, Held::Draw(merge(run, &strides), gl));
+        }
+        at += 1;
+    }
+}
+
+fn merge(mut jobs: Vec<DrawJob>, strides: &[usize]) -> DrawJob {
+    let (bytes, starts, packed, count, vertices) = {
+        // each mesh's vertices, from its first to the highest it indexes
+        let meshes: Vec<(&[Arc<[u8]>], &[u8], i32, u32)> = jobs
+            .iter()
+            .filter_map(|job| match &job.geometry {
+                Submit::Shaded { attributes: Attributes::Resident { arrays, .. }, indices, count, range, resident_indices, .. } => Some((&arrays[..], resident_indices.as_deref().unwrap_or(indices), *count, range.1 + 1)),
+                _ => None,
+            })
+            .collect();
+        let vertices: usize = meshes.iter().map(|mesh| mesh.3 as usize).sum();
+        let mut starts = Vec::with_capacity(strides.len());
+        let mut size = 0usize;
+        for &stride in strides {
+            size = size.next_multiple_of(16);
+            starts.push(size);
+            size += vertices * stride;
+        }
+        let mut bytes = BYTES.take(size.max(16));
+        bytes.resize(size.max(16), 0);
+        let wide = vertices > 0x1_0000;
+        let mut packed = BYTES.take(meshes.iter().map(|mesh| mesh.2 as usize).sum::<usize>() * if wide { 4 } else { 2 });
+        let mut base = 0;
+        for &(arrays, mesh_indices, count, used) in &meshes {
+            let used = used as usize;
+            for (index, array) in arrays.iter().enumerate() {
+                let stride = strides[index];
+                let length = array.len().min(used * stride);
+                let at = starts[index] + base * stride;
+                bytes[at..at + length].copy_from_slice(&array[..length]);
+            }
+            let mut put = |index: u32| match wide {
+                false => packed.extend_from_slice(&(index as u16).to_le_bytes()),
+                true => packed.extend_from_slice(&index.to_le_bytes()),
+            };
+            if mesh_indices.len() == count as usize * 2 {
+                mesh_indices.as_chunks::<2>().0.iter().for_each(|pair| put(u16::from_le_bytes(*pair) as u32 + base as u32));
+            } else {
+                mesh_indices.as_chunks::<4>().0.iter().for_each(|quad| put(u32::from_le_bytes(*quad) + base as u32));
+            }
+            base += used;
+        }
+        let count = packed.len() / if wide { 4 } else { 2 };
+        (bytes, starts, packed, count as i32, vertices)
+    };
+    let mut merged = jobs.swap_remove(0);
+    for job in jobs {
+        if let Submit::Shaded { uniforms, attributes: Attributes::Resident { arrays, slots, .. }, indices, .. } = job.geometry {
+            SHARED.give(uniforms);
+            ARRAYS.give(arrays);
+            SLOTS.give(slots);
+            BYTES.give(indices);
+        }
+        SHARED.give(job.uniforms);
+    }
+    if let Submit::Shaded { attributes, indices, count: merged_count, range, resident_indices, .. } = &mut merged.geometry {
+        if let Attributes::Resident { arrays, slots, .. } = std::mem::replace(attributes, Attributes::Packed { bytes: Vec::new(), stride: 0 }) {
+            let fetched = slots
+                .iter()
+                .map(|(array, attribute)| match *attribute {
+                    Attribute::Array { offset, ty, count, stride } => Attribute::Array { offset: starts[*array] + offset, ty, count, stride },
+                    Attribute::Constant(value) => Attribute::Constant(value),
+                })
+                .collect();
+            *attributes = Attributes::Fetched { bytes, slots: fetched };
+            ARRAYS.give(arrays);
+            SLOTS.give(slots);
+        }
+        BYTES.give(std::mem::replace(indices, packed));
+        *merged_count = count;
+        *range = (range.0, vertices as u32 - 1);
+        *resident_indices = None;
+    }
+    merged
+}
+
 impl Worker {
     fn start() -> Result<(Worker, GlRef, Option<Compiler>), String> {
         let (jobs, receiver) = std::sync::mpsc::channel::<(bool, Job)>();
@@ -1400,6 +1736,8 @@ impl Worker {
                         set_layout(if turn.is_some() { (height, width) } else { (width, height) });
                         PANEL.with(|screen| *screen.borrow_mut() = Some(Panel { egl, output, program: None, textures: [None, None], empty: None, linear: None, overlay: None, overlay_textures: HashMap::new(), between: Between::default(), canvas: None, second: None }));
                     }
+                    // SAFETY: on the GL thread, its context current
+                    let _ = programs::RENDERER.set(unsafe { format!("{} ({})", gl.get_parameter_string(glow::RENDERER), gl.get_parameter_string(glow::VERSION)) });
                     let gl: &'static glow::Context = Box::leak(Box::new(gl));
                     GL_CONTEXT.set(Some(gl));
                     SHARE_GROUP.set(egl as *const Egl as usize);
@@ -1465,7 +1803,9 @@ impl Worker {
             *held = DRAWN.take(16);
         }
         held.push(item);
-        if held.len() >= 16 {
+        // a run of draws merged into one goes whole, up to a point
+        let running = || matches!(&held[held.len() - 2..], [Held::Draw(last, _), Held::Draw(next, _)] if mergeable(last, next));
+        if held.len() >= 64 || held.len() >= 16 && !(merging() && running()) {
             let draws = std::mem::take(&mut *held);
             drop(held);
             self.send_draws(draws);
@@ -1480,6 +1820,7 @@ impl Worker {
     }
 
     fn send_draws(&self, mut draws: Vec<Held>) {
+        merge_runs(&mut draws);
         self.jobs
             .send((
                 true,
@@ -1569,7 +1910,9 @@ pub struct Gles {
     transfer: Option<glow::Program>,
     reinterpreter: Option<glow::Program>,
     /// the last draw's colour words and program and what they came from.
-    fragment: Option<((u64, u32, [bool; 3], bool, bool, u64), Vec<u32>, glow::Program)>,
+    fragment: Option<((u64, u32, [bool; 3], bool, bool, u64), Arc<[u32]>, glow::Program, u64)>,
+    /// the last draw's vertex uniform words and their hash.
+    vertex_words: Option<(Arc<[u32]>, u64)>,
     upright: Option<glow::Program>,
     packers: Option<(glow::Program, glow::Program, glow::VertexArray)>,
     copiers: Option<([glow::Program; 3], glow::VertexArray)>,
@@ -1587,6 +1930,14 @@ pub struct Gles {
     /// the batch room was last made in, and the programs that got a second
     /// try after it.
     room_made: Option<u64>,
+    /// the memory left when room was last made for it, and how many batches
+    /// to wait before the next: longer each time that gave little back.
+    room_left: u64,
+    room_wait: u64,
+    /// how many linked programs stay alive at most, ZAKURO_PROGRAM_CAP, none
+    /// when 0: Mali-G31's r13p0 driver, on handhelds of 1 GB, fails to link
+    /// any more past a few hundred and then draws on the CPU.
+    program_cap: usize,
     retried: rustc_hash::FxHashSet<ProgramKey>,
     /// fingerprints of the sources the driver crashed on before.
     crashed: rustc_hash::FxHashSet<u64>,
@@ -1595,6 +1946,9 @@ pub struct Gles {
     warned_logic_op: bool,
     preloading: bool,
     precaching: bool,
+    /// the programs the manifest has a line for, so one built again after
+    /// it was let go isn't written in twice.
+    noted: rustc_hash::FxHashSet<ProgramKey>,
     /// the precache list's programs, built at a first start, with the setup
     /// each came from: one the game uses goes into the manifest then, as the
     /// next starts prepare the manifest and leave the list.
@@ -1673,6 +2027,7 @@ impl Gles {
             LOCAL.with(|local| {
                 *local.borrow_mut() = Some(Local { cache: Cached::default(), disturbed: true, uniforms, shading, inputs, indices, vertices, resident: Resident::default(), tables, tables_at: None, table_sets: Default::default(), clears: Vec::new(), occlusion: Occlusion::default() });
             });
+            let program_cap = std::env::var("ZAKURO_PROGRAM_CAP").ok().and_then(|cap| cap.parse().ok()).unwrap_or(if name.contains("r13p0") { 200 } else { 0 });
             let mut gles = Gles {
                 gl,
                 worker,
@@ -1708,6 +2063,7 @@ impl Gles {
                 transfer: None,
                 reinterpreter: None,
                 fragment: None,
+                vertex_words: None,
                 upright: None,
                 packers: None,
                 copiers: None,
@@ -1719,12 +2075,16 @@ impl Gles {
                 program_used: Default::default(),
                 stamped: None,
                 room_made: None,
+                room_left: 0,
+                room_wait: 600,
+                program_cap,
                 retried: Default::default(),
                 crashed: crashed(),
                 pictures: 0,
                 warned_logic_op: false,
                 preloading: false,
                 precaching: false,
+                noted: Default::default(),
                 precached: HashMap::new(),
                 precache_stamp: None,
                 precache: None,
@@ -2542,11 +2902,14 @@ impl Gles {
         let input_kind = Kind::Color(t.input_format);
         let output_kind = Kind::Color(t.output_format);
         static CPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if t.copy.0 == 0 || t.copy.1 == 0 || *CPU.get_or_init(|| crate::switch("ZAKURO_CPU_TRANSFERS", "display transfers on the CPU")) {
+        // flipped, an input shorter than the output fills the output's last
+        // rows, which the CPU puts where they go
+        let short = t.flip && t.copy.1 < t.output_height;
+        if t.copy.0 == 0 || t.copy.1 == 0 || short || *CPU.get_or_init(|| crate::switch("ZAKURO_CPU_TRANSFERS", "display transfers on the CPU")) {
             return Ok(false);
         }
+        // the input rows read, from the first
         let rows = t.copy.1 * t.scale.1;
-        let first = if t.flip { t.input_height - rows } else { 0 };
         // a linear input is a picture an earlier transfer left linear, as
         // Paper Mario's, read the same way, row by row rather than eight
         let tiled = !t.input_linear;
@@ -2554,7 +2917,7 @@ impl Gles {
         let tile_rows = step * t.input_width * input_kind.bytes();
         let row_in = |s: &Surface| {
             let offset = t.input.checked_sub(s.addr).filter(|offset| offset % tile_rows == 0)? / tile_rows * step;
-            (offset + first + rows <= s.height).then_some(offset)
+            (offset + rows <= s.height).then_some(offset)
         };
         let output_len = t.output_width * t.output_height * output_kind.bytes();
         let Some((addr, input_size, row, drawn_under)) = self
@@ -2576,7 +2939,7 @@ impl Gles {
         // or the output takes rows of the drawing nothing drew and the copy
         // doesn't read, as RE:R and MH3U put their bottom screen just
         // before the rows of the drawing they copy to it
-        let read = (addr as u64 + ((row + first) / step * tile_rows) as u64, addr as u64 + ((row + first + rows).div_ceil(step) * tile_rows) as u64);
+        let read = (addr as u64 + (row / step * tile_rows) as u64, addr as u64 + ((row + rows).div_ceil(step) * tile_rows) as u64);
         let beside = !drawn_under && (read.1 <= t.output as u64 || output_end <= read.0);
         if !beside && (addr as u64) < output_end - gap && (t.output as u64) < input_end {
             return Ok(false);
@@ -2620,7 +2983,8 @@ impl Gles {
             let pair = |name: &str, x: u32, y: u32| gl.uniform_2_i32(gl.get_uniform_location(program, name).as_ref(), x as i32, y as i32);
             pair("size", up(t.copy.0), up(t.copy.1));
             pair("scale", t.scale.0, t.scale.1);
-            int("input_height", up(t.input_height) as i32);
+            // a flip turns the rows read over, not the whole input
+            int("input_height", up(rows) as i32);
             int("output_height", up(t.output_height) as i32);
             int("flip", t.flip as i32);
             int("input_format", format_index(t.input_format));
@@ -2968,14 +3332,49 @@ impl Gles {
             Ok(program) => program,
             Err(error) if error != REFUSED && self.retried.insert(key.clone()) => {
                 log::warn!("{error}");
-                self.make_room();
+                self.make_room("the driver could not build a program");
                 build_program(&self.gl, &compiled, &fragment, cached.as_deref())?
             }
             Err(error) => return Err(error),
         };
         self.programs.insert(key.clone(), program);
         self.note_program(&key);
+        self.cap_programs(&key);
         Ok(Some(program))
+    }
+
+    /// past the cap, the programs drawn with longest ago let go of, down to
+    /// four fifths of it, but for the one just built and those the batch
+    /// being made draws with: their binaries stay cached, so one needed
+    /// again links quickly.
+    fn cap_programs(&mut self, kept: &ProgramKey) {
+        if self.program_cap == 0 {
+            return;
+        }
+        // one built and not drawn with yet counts as the newest
+        if let Some(&program) = self.programs.get(kept) {
+            self.program_used.entry(program).or_insert(self.flushes);
+        }
+        if self.programs.len() <= self.program_cap {
+            return;
+        }
+        let mut oldest: Vec<(u64, ProgramKey)> = self.programs.iter().filter(|(key, _)| *key != kept).map(|(key, program)| (self.program_used.get(program).copied().unwrap_or(0), key.clone())).collect();
+        oldest.sort_unstable_by_key(|(at, _)| *at);
+        let mut programs = Vec::new();
+        for (at, key) in oldest.into_iter().take(self.programs.len() - self.program_cap * 4 / 5) {
+            if at == self.flushes {
+                break;
+            }
+            if let Some(program) = self.programs.remove(&key) {
+                self.program_used.remove(&program);
+                programs.push(program);
+            }
+        }
+        self.fragment = None;
+        self.stamped = None;
+        log::info!("let go of {} programs, keeping {} at most for this driver", programs.len(), self.program_cap);
+        let gl = self.gl;
+        self.worker.post_keeping(move || programs.into_iter().for_each(|program| delete_program(&gl, program)));
     }
 
     /// takes up what the compiler thread finished, waiting for one when
@@ -2998,6 +3397,7 @@ impl Gles {
                 Ok(program) => {
                     self.programs.insert(key.clone(), program);
                     self.note_program(&key);
+                    self.cap_programs(&key);
                 }
                 Err(error) if error == SAVED => {}
                 Err(error) if error == SKIPPED => {
@@ -3011,7 +3411,7 @@ impl Gles {
                     if error != REFUSED {
                         log::warn!("{error}");
                         if self.retried.insert(key.clone()) {
-                            self.make_room();
+                            self.make_room("the driver could not build a program");
                             continue;
                         }
                     }
@@ -3040,7 +3440,7 @@ impl Gles {
     /// run to prepare at startup.
     fn note_program(&mut self, key: &ProgramKey) {
         let Some(inputs) = self.inputs.remove(key) else { return };
-        if self.preloading || key.0[29] != 0 {
+        if self.preloading || key.0[29] != 0 || !self.noted.insert(key.clone()) {
             return;
         }
         let vertex = key.3;
@@ -3726,6 +4126,18 @@ impl Gles {
         if flushes.is_multiple_of(600) {
             log::debug!("{} surfaces, {} textures, {} programs", self.surfaces.len(), self.textures.len(), self.programs.len());
         }
+        // the system near killing the program for its memory, on a handheld
+        // whose driver keeps what each new shader took: Miku on an RG DS
+        // Plus climbed to 740 MiB over a few songs
+        if flushes.is_multiple_of(120) && self.room_made.is_none_or(|at| flushes - at > self.room_wait) {
+            if let Some((available, low)) = memory_available_mib().filter(|&(mib, low)| mib < low) {
+                // the driver keeping what it took, a purge gives little back,
+                // and one every few seconds is a hitch every few seconds
+                self.room_wait = if self.room_made.is_some() && available < self.room_left + 32 { (self.room_wait * 2).min(9600) } else { 600 };
+                self.room_left = available;
+                self.make_room(&format!("{available} MiB of memory left, under {low}"));
+            }
+        }
         let mut gone = Vec::new();
         self.textures.retain(|_, texture| {
             // one whose texels the cache let go of, for new ones at the same
@@ -3755,11 +4167,11 @@ impl Gles {
     }
 
     /// lets go of what the driver holds that can be made again when it
-    /// could not build a program, on a handheld its memory running out: the
+    /// could not build a program or memory runs low, on a handheld: the
     /// textures, the vertex arrays kept on the GPU and the programs nothing
     /// drew with for a while, rather than every draw after it going to the
     /// CPU. Once a batch at most.
-    fn make_room(&mut self) {
+    fn make_room(&mut self, why: &str) {
         if self.room_made == Some(self.flushes) {
             return;
         }
@@ -3789,7 +4201,7 @@ impl Gles {
         }
         self.fragment = None;
         self.stamped = None;
-        log::warn!("the driver could not build a program: letting go of {} textures, {} programs and the vertex arrays kept on the GPU", textures.len(), programs.len());
+        log::warn!("{why}: letting go of {} textures, {} programs and the vertex arrays kept on the GPU", textures.len(), programs.len());
         let gl = self.gl;
         self.worker.post_keeping(move || {
             disturb();
@@ -4440,11 +4852,9 @@ impl Gles {
         let check = *CHECK.get_or_init(|| crate::switch("ZAKURO_CHECK_REUSE", "reused colour words checked"));
         let key = (draw.fragment_state, enabled | split << 4, sources.map(|source| source.is_some()), shaded, writes_depth, vertex);
         let same = self.fragment.as_ref().is_some_and(|(last, ..)| *last == key);
-        let (words, program) = if same && !check {
-            let (_, last, program) = self.fragment.as_ref().expect("the last draw's");
-            let mut words = WORDS.take(UNIFORM_WORDS);
-            words.extend_from_slice(last);
-            (words, *program)
+        let (words, program, hash) = if same && !check {
+            let (_, last, program, hash) = self.fragment.as_ref().expect("the last draw's");
+            (last.clone(), *program, *hash)
         } else {
             let mut words = WORDS.take(UNIFORM_WORDS);
             for base in STAGE_REGISTERS {
@@ -4509,23 +4919,21 @@ impl Gles {
                 }
             };
             if same {
-                let (_, last, last_program) = self.fragment.as_ref().expect("the last draw's");
-                if *last != words || *last_program != program {
+                let (_, last, last_program, _) = self.fragment.as_ref().expect("the last draw's");
+                if last[..] != words[..] || *last_program != program {
                     let changed: Vec<usize> = (0..words.len()).filter(|&i| last.get(i) != words.get(i)).collect();
                     log::warn!("reused colour words differ at {changed:?}, program the same {}", *last_program == program);
                 }
             }
+            let hash = words_hash(&words);
+            let shared = SHARED.copy(&words);
+            WORDS.give(words);
             if exact {
-                match &mut self.fragment {
-                    Some((last_key, last, last_program)) => {
-                        (*last_key, *last_program) = (key, program);
-                        last.clear();
-                        last.extend_from_slice(&words);
-                    }
-                    None => self.fragment = Some((key, words.to_vec(), program)),
+                if let Some((_, old, ..)) = self.fragment.replace((key, shared.clone(), program, hash)) {
+                    SHARED.give(old);
                 }
             }
-            (words, program)
+            (shared, program, hash)
         };
         if self.stamped != Some((program, self.flushes)) {
             self.stamped = Some((program, self.flushes));
@@ -4582,7 +4990,7 @@ impl Gles {
                 let y = if flip { draw.height as f32 - y - height } else { y };
                 let viewport = [(x * k).round() as i32, ((y + raise as f32) * k).round() as i32, (width * k).round() as i32, (height * k).round() as i32];
                 let shaded = timed(16);
-                let (uniforms, inputs, stride) = Self::shading_bytes(shading, depth_map);
+                let (uniforms, uniforms_hash, inputs, stride) = Self::shading_bytes(&mut self.vertex_words, shading, depth_map);
                 let attributes = match shading.fetched {
                     Some(fetched) if crate::fast_with(crate::speedup::ARRAYS) => {
                         let read = shading.unit.inputs_read();
@@ -4593,7 +5001,7 @@ impl Gles {
                         }));
                         let mut arrays = ARRAYS.take(fetched.arrays.len());
                         arrays.extend(fetched.arrays.iter().map(|array| array.bytes.clone()));
-                        Attributes::Resident { arrays, slots }
+                        Attributes::Resident { arrays, slots, streamed: fetched.arrays.iter().enumerate().fold(0, |streamed, (index, array)| streamed | ((array.changed && array.bytes.len() <= STREAMED_BYTES) as u32) << index) }
                     }
                     Some(fetched) => {
                         let mut bytes = BYTES.take(fetched.arrays.iter().map(|array| array.bytes.len() + 16).sum());
@@ -4635,7 +5043,7 @@ impl Gles {
                     }
                 };
                 drop(shaded);
-                Submit::Shaded { viewport, cull, uniforms, attributes, indices, count: kept as i32, range, resident_indices }
+                Submit::Shaded { viewport, cull, uniforms_hash, uniforms, attributes, indices, count: kept as i32, range, resident_indices }
             }
         };
         static CULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -4656,6 +5064,7 @@ impl Gles {
             depth_mask: depth.is_some() && depth_write,
             stencil: stencil_test.then(|| (stencil_compare, r[REG_STENCIL_OP] & 0x777, writable)),
             bound,
+            uniforms_hash: hash,
             uniforms: words,
             vertex_array: self.vertex_array,
             shaded_array: self.shaded_array,
@@ -4779,23 +5188,38 @@ impl Gles {
         result.ok_or_else(|| "the vertex program stays on the CPU".to_owned())
     }
 
-    fn shading_bytes(shading: &Shading, depth_map: DepthMap) -> (Vec<u32>, Vec<u8>, usize) {
+    fn shading_bytes(last: &mut Option<(Arc<[u32]>, u64)>, shading: &Shading, depth_map: DepthMap) -> (Arc<[u32]>, u64, Vec<u8>, usize) {
         let unit = shading.unit;
         let read = unit.inputs_read();
         let registers = || (0..INPUT_REGISTERS).filter(move |r| read & (1 << r) != 0);
         let count = registers().count();
-        let mut words = WORDS.take(452);
-        words.extend(unit.float_uniforms.iter().flatten().map(|value| value.to_bits()));
-        for [count, start, step, _] in unit.int_uniforms {
-            words.extend([count as u32, start as u32, step as i8 as u32, 0]);
+        // SAFETY: the floats' own bits
+        let floats: &[u32] = unsafe { std::slice::from_raw_parts(unit.float_uniforms.as_ptr().cast(), FLOAT_UNIFORMS * 4) };
+        let mut rest = [0; 28];
+        for (words, [count, start, step, _]) in rest.as_chunks_mut::<4>().0.iter_mut().zip(unit.int_uniforms) {
+            *words = [count as u32, start as u32, step as i8 as u32, 0];
         }
-        words.extend([unit.bool_uniforms as u32, unit.entry_point, count as u32, 0]);
-        words.extend([depth_map.scale.to_bits(), depth_map.offset.to_bits(), 0, 0]);
         let (x, y, width, height) = shading.viewport;
-        words.extend([x, y, width, height].map(f32::to_bits));
+        rest[16..].copy_from_slice(&[unit.bool_uniforms as u32, unit.entry_point, count as u32, 0, depth_map.scale.to_bits(), depth_map.offset.to_bits(), 0, 0, x.to_bits(), y.to_bits(), width.to_bits(), height.to_bits()]);
+        // most draws' uniforms are the last one's, kept rather than copied
+        // and hashed again
+        let (words, hash) = match last {
+            Some((words, hash)) if words[..floats.len()] == *floats && words[floats.len()..] == rest => (words.clone(), *hash),
+            _ => {
+                let mut all = [0; FLOAT_UNIFORMS * 4 + 28];
+                all[..floats.len()].copy_from_slice(floats);
+                all[floats.len()..].copy_from_slice(&rest);
+                let words = SHARED.copy(&all);
+                let hash = words_hash(&words);
+                if let Some((old, _)) = last.replace((words.clone(), hash)) {
+                    SHARED.give(old);
+                }
+                (words, hash)
+            }
+        };
         // the vertices the GPU fetches itself have no inputs to pack
         if shading.fetched.is_some() {
-            return (words, Vec::new(), count);
+            return (words, hash, Vec::new(), count);
         }
         let mut inputs = BYTES.take((shading.inputs.len() * count).max(1) * 16);
         for input in shading.inputs {
@@ -4808,7 +5232,7 @@ impl Gles {
         if inputs.is_empty() {
             inputs.resize(16, 0);
         }
-        (words, inputs, count)
+        (words, hash, inputs, count)
     }
 }
 
@@ -4832,6 +5256,89 @@ mod tests {
         assert_eq!(Gles::scaled_extent(240, 3), 180);
         assert_eq!(Gles::scaled_extent(1, 2), 1);
     }
+
+    #[test]
+    fn resident_constants_compare_float_bits() {
+        assert!(Attribute::Constant([0.0; 4]) != Attribute::Constant([-0.0, 0.0, 0.0, 0.0]));
+        let nan = f32::from_bits(0x7fc0_1234);
+        assert!(Attribute::Constant([nan; 4]) == Attribute::Constant([nan; 4]));
+        assert!(Attribute::Constant([nan; 4]) != Attribute::Constant([f32::from_bits(0x7fc0_1235); 4]));
+        let array = |offset| Attribute::Array { offset, ty: 3, count: 4, stride: 16 };
+        assert!(array(0) == array(0));
+        assert!(array(0) != array(16));
+    }
+
+    #[test]
+    fn resident_cache_hits_keep_vertices_alive_for_new_indices() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => { eprintln!("no OpenGL ES here, skipped: {error}"); return; }
+        };
+        let (vertex_array, shaded_array, blank) = (gles.vertex_array, gles.shaded_array, gles.blank);
+        let observed = gles.worker.run(|| {
+            let gl = GL_CONTEXT.with(|gl| gl.get()).expect("the GL thread's context");
+            // SAFETY: all objects and accesses are on the owning GL thread.
+            unsafe {
+                eprintln!("resident-lifetime GLES renderer: {}; vendor: {}", gl.get_parameter_string(glow::RENDERER), gl.get_parameter_string(glow::VENDOR));
+                let vertex = "#version 310 es\nlayout(location = 0) in vec4 first;\nlayout(location = 0) out vec4 passed;\nvoid main() { vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0); gl_Position = vec4(p, 0.0, 1.0); passed = first; }\n";
+                let fragment = "#version 310 es\nprecision highp float;\nlayout(location = 0) in vec4 passed;\nlayout(location = 0) out vec4 color;\nvoid main() { color = passed; }\n";
+                let program = link(gl, vertex, fragment).unwrap();
+                let image = gl.create_renderbuffer().unwrap();
+                gl.bind_renderbuffer(glow::RENDERBUFFER, Some(image));
+                gl.renderbuffer_storage(glow::RENDERBUFFER, glow::RGBA8, 1, 1);
+                let framebuffer = gl.create_framebuffer().unwrap();
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+                gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::RENDERBUFFER, Some(image));
+                assert_eq!(gl.check_framebuffer_status(glow::FRAMEBUFFER), glow::FRAMEBUFFER_COMPLETE);
+                disturb();
+                // Exactly the real 64 MiB budget: no fabricated accounting,
+                // environment override, or test-only cache implementation.
+                let mut bytes = vec![0; RESIDENT_BYTES];
+                let red: Vec<u8> = [1.0f32, 0.0, 0.0, 1.0].into_iter().flat_map(f32::to_le_bytes).collect();
+                for vertex in bytes[..48].chunks_exact_mut(16) { vertex.copy_from_slice(&red); }
+                let vertices: Arc<[u8]> = bytes.into();
+                let key = (Arc::as_ptr(&vertices) as *const u8 as usize, vertices.len());
+                let index_bytes = || [0u16, 1, 2].into_iter().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+                let mut observations = Vec::new();
+                let mut original_buffer = None;
+                for step in 0..3 {
+                    gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                    gl.clear(glow::COLOR_BUFFER_BIT);
+                    let prepared = (step > 0).then(|| Arc::<[u8]>::from(index_bytes()));
+                    let geometry = Submit::Shaded {
+                        viewport: [0, 0, 1, 1], cull: 0, uniforms: Arc::from([0; 4]), uniforms_hash: words_hash(&[0; 4]),
+                        attributes: Attributes::Resident { arrays: vec![vertices.clone()], slots: vec![(0, Attribute::Array { offset: 0, ty: 3, count: 4, stride: 16 })], streamed: 0 },
+                        indices: if prepared.is_none() { index_bytes() } else { Vec::new() },
+                        count: 3, range: (0, 2), resident_indices: prepared,
+                    };
+                    let job = DrawJob {
+                        occlusion: None, framebuffer, program, depth_range: (0.0, 1.0), scissor: [0, 0, 1, 1], color_mask: 0xF,
+                        blend: None, depth: None, depth_mask: false, stencil: None, bound: [(blank, None); 6],
+                        uniforms: Arc::from([0; 4]), uniforms_hash: words_hash(&[0; 4]), vertex_array, shaded_array, geometry, targets: [None, None], sources: [None; 3], tables: None,
+                    };
+                    job.submit(GlRef(gl)).unwrap();
+                    let current = local(|local| local.resident.buffers.get(&key).map(|(buffer, _, used)| (*buffer, *used == local.resident.draws)));
+                    if step == 0 { original_buffer = current.map(|(buffer, _)| buffer); }
+                    let alive = original_buffer.is_some_and(|buffer| gl.is_buffer(buffer));
+                    let mut pixel = [0u8; 4];
+                    gl.read_pixels(0, 0, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixel)));
+                    observations.push((current == original_buffer.map(|buffer| (buffer, true)), alive, pixel, gl.get_error()));
+                }
+                gl.delete_program(program); gl.delete_framebuffer(framebuffer); gl.delete_renderbuffer(image);
+                disturb();
+                observations
+            }
+        });
+        // Shut down even when a regression assertion below will fail.
+        gles.stop();
+        assert_eq!(observed.len(), 3);
+        for (step, (same_and_current, alive, pixel, error)) in observed.into_iter().enumerate() {
+            assert!(same_and_current && alive, "step {step}: cached vertex buffer lost before draw");
+            assert_eq!(pixel, [255, 0, 0, 255], "step {step}: current/next cache hit pixels");
+            assert_eq!(error, glow::NO_ERROR, "step {step}: GL error");
+        }
+    }
+
 
     /// guest memory as one flat block from address zero.
     struct Flat(Vec<u8>);
@@ -4879,6 +5386,8 @@ mod tests {
         assert!(build().is_err());
         assert!(cached.with_extension("refused").exists());
         assert_eq!(build().unwrap_err(), REFUSED);
+        std::fs::write(cached.with_extension("refused"), "could not link a program, ").unwrap();
+        assert_ne!(build().unwrap_err(), REFUSED);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -5116,6 +5625,92 @@ mod tests {
             failures
         });
         assert!(failures.is_empty(), "pipelines that did not validate: {failures:#?}");
+    }
+
+    #[test]
+    fn draws_alike_but_for_their_meshes_go_as_one() {
+        let name = |n: u32| std::num::NonZeroU32::new(n).unwrap();
+        let mesh = |base: u8, vertices: usize, indices: &[u16], prepared: bool, uniform: u32| {
+            let positions: Arc<[u8]> = (0..vertices * 8).map(|i| base.wrapping_add(i as u8)).collect::<Vec<u8>>().into();
+            let colors: Arc<[u8]> = (0..vertices * 4).map(|i| 200u8.wrapping_add(base).wrapping_add(i as u8)).collect::<Vec<u8>>().into();
+            let bytes: Vec<u8> = indices.iter().flat_map(|index| index.to_le_bytes()).collect();
+            let low = *indices.iter().min().unwrap() as u32;
+            let geometry = Submit::Shaded {
+                viewport: [0, 0, 400, 240], cull: 0, uniforms: Arc::from([uniform; 8]), uniforms_hash: words_hash(&[uniform; 8]),
+                attributes: Attributes::Resident {
+                    arrays: vec![positions, colors],
+                    slots: vec![(0, Attribute::Array { offset: 0, ty: 3, count: 2, stride: 8 }), (1, Attribute::Array { offset: 0, ty: 1, count: 4, stride: 4 }), (0, Attribute::Constant([1.0; 4]))],
+                    streamed: 0,
+                },
+                indices: if prepared { Vec::new() } else { bytes.clone() },
+                count: indices.len() as i32,
+                range: (low, vertices as u32 - 1),
+                resident_indices: prepared.then(|| Arc::from(bytes)),
+            };
+            Held::Draw(
+                DrawJob {
+                    occlusion: None, framebuffer: glow::NativeFramebuffer(name(1)), program: glow::NativeProgram(name(2)), depth_range: (0.0, 1.0), scissor: [0, 0, 400, 240], color_mask: 0xF,
+                    blend: None, depth: Some(glow::LESS), depth_mask: true, stencil: None, bound: [(glow::NativeTexture(name(3)), None); 6],
+                    uniforms: Arc::from([7; 4]), uniforms_hash: words_hash(&[7; 4]), vertex_array: glow::NativeVertexArray(name(4)), shaded_array: glow::NativeVertexArray(name(5)),
+                    geometry, targets: [None, None], sources: [None; 3], tables: None,
+                },
+                GlRef(std::ptr::null()),
+            )
+        };
+        // a mesh too big to copy each frame stays apart, in its buffer
+        let mut big = vec![mesh(0, 3, &[0, 1, 2], false, 1), mesh(0, MERGED_BYTES / 12, &[0, 1, 2], false, 1)];
+        merge_alike(&mut big);
+        assert_eq!(big.len(), 2);
+        let mut held = vec![mesh(0, 3, &[0, 1, 2], false, 1), mesh(50, 4, &[1, 2, 3], false, 1), mesh(100, 3, &[0, 2, 1], true, 1), mesh(150, 3, &[0, 1, 2], false, 2)];
+        merge_alike(&mut held);
+        assert_eq!(held.len(), 2, "the three alike go as one, the one with other shading stays apart");
+        let Held::Draw(job, _) = &held[0] else { panic!("a draw") };
+        let Submit::Shaded { attributes: Attributes::Fetched { bytes, slots }, indices, count, range, resident_indices, .. } = &job.geometry else { panic!("merged into fetched arrays") };
+        assert_eq!((*count, *range, resident_indices.is_none()), (9, (0, 9), true));
+        let indices: Vec<u16> = indices.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
+        assert_eq!(indices, [0, 1, 2, 4, 5, 6, 7, 9, 8]);
+        // the positions' block, then the colors' at the next 16 bytes past ten vertices of 8
+        assert!(slots[0] == Attribute::Array { offset: 0, ty: 3, count: 2, stride: 8 });
+        assert!(slots[1] == Attribute::Array { offset: 80, ty: 1, count: 4, stride: 4 });
+        assert!(slots[2] == Attribute::Constant([1.0; 4]));
+        let expect_positions: Vec<u8> = (0..24).map(|i| i as u8).chain((0..32).map(|i| 50 + i as u8)).chain((0..24).map(|i| 100 + i as u8)).collect();
+        assert_eq!(&bytes[..80], &expect_positions[..]);
+        let expect_colors: Vec<u8> = (0..12).map(|i| 200 + i as u8).chain((0..16).map(|i| 250u8.wrapping_add(i as u8))).chain((0..12).map(|i| 44 + i as u8)).collect();
+        assert_eq!(&bytes[80..120], &expect_colors[..]);
+    }
+
+    #[test]
+    fn a_separable_stage_goes_with_the_last_program_that_had_it() {
+        let gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        if (0..PIPELINE_FNS.len()).any(|index| pipeline_fn(index) == 0) {
+            eprintln!("no program pipelines here, skipped");
+            return;
+        }
+        let worker = gles.worker.clone();
+        worker.run(|| {
+            let gl = GL_CONTEXT.with(|gl| gl.get()).expect("the GL thread's context");
+            let held = |stage: glow::Program| STAGE_PROGRAMS.lock().unwrap().as_ref().unwrap().iter().any(|(&(group, _, _), &kept)| group == SHARE_GROUP.get() && kept == stage);
+            let tokens: Vec<glow::Program> = [0, 1]
+                .map(|lighting| {
+                    let mut constants = [0u32; FRAGMENT_CONSTANTS];
+                    constants[26] = lighting;
+                    build_separable(gl, VERTEX_SOURCE, &fragment_source(&generic_constants(&constants), false, &[])).expect("the stages build")
+                })
+                .into();
+            let stages: Vec<(glow::Program, glow::Program)> = tokens.iter().map(|token| SEPARATE.lock().unwrap().as_ref().unwrap()[&(SHARE_GROUP.get(), *token)]).collect();
+            assert_eq!(stages[0].0, stages[1].0, "the two share their vertex stage");
+            delete_program(gl, tokens[0]);
+            assert!(held(stages[0].0), "the vertex stage the other program has stays");
+            assert!(!held(stages[0].1), "the fragment stage only the first had goes");
+            delete_program(gl, tokens[1]);
+            assert!(!held(stages[1].0) && !held(stages[1].1), "the last program takes its stages with it");
+        });
     }
 
     #[test]
