@@ -18,7 +18,7 @@ Before you start, check [which games work](docs/compatibility.md),
 
 - **A device:**
   - a Linux handheld from the [list](README.md#handhelds), or
-  - an Android phone or handheld with Android 11 or newer, 64-bit (almost
+  - an Android phone or handheld with Android 9 or newer, 64-bit (almost
     any from the last few years)
 - **Something to build the games on**, one of:
   - **a PC with Windows or Linux.** Docker or Podman aren't needed any

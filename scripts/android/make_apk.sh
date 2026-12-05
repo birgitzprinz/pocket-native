@@ -31,7 +31,7 @@ mkdir -p "$work/classes" "$work/dex"
 mapfile -t sources < <(find "$here/java" -name '*.java')
 javac -nowarn --release 11 -classpath "$ANDROID_JAR" -d "$work/classes" "${sources[@]}"
 mapfile -t classes < <(find "$work/classes" -name '*.class')
-"$BUILD_TOOLS_BIN/d8" --min-api 30 --lib "$ANDROID_JAR" --output "$work/dex" "${classes[@]}"
+"$BUILD_TOOLS_BIN/d8" --min-api 28 --lib "$ANDROID_JAR" --output "$work/dex" "${classes[@]}"
 (cd "$work/dex" && zip -q "$work/unaligned.apk" classes.dex)
 mkdir -p "$work/lib/arm64-v8a"
 cp "$engine" "$work/lib/arm64-v8a/libpocketnative.so"

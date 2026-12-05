@@ -48,6 +48,7 @@ struct Shared {
     fd: i32,
     base: *mut u8,
     len: usize,
+    punch_holes: bool,
 }
 
 impl Shared {
@@ -55,11 +56,25 @@ impl Shared {
     fn new(len: usize) -> Option<Shared> {
         // SAFETY: plain system calls, every result checked
         unsafe {
-            let fd = libc::memfd_create(c"zakuro-physical".as_ptr(), libc::MFD_CLOEXEC);
+            #[cfg(target_os = "linux")]
+            let (fd, punch_holes) = (libc::memfd_create(c"zakuro-physical".as_ptr(), libc::MFD_CLOEXEC), true);
+            #[cfg(target_os = "android")]
+            let (fd, punch_holes) = {
+                let fd = libc::syscall(libc::SYS_memfd_create, c"zakuro-physical".as_ptr(), libc::MFD_CLOEXEC) as libc::c_int;
+                if fd >= 0 {
+                    (fd, true)
+                } else {
+                    #[link(name = "android")]
+                    unsafe extern "C" {
+                        fn ASharedMemory_create(name: *const libc::c_char, size: usize) -> libc::c_int;
+                    }
+                    (ASharedMemory_create(c"zakuro-physical".as_ptr(), len), false)
+                }
+            };
             if fd < 0 {
                 return None;
             }
-            if libc::ftruncate(fd, len as libc::off_t) != 0 {
+            if punch_holes && libc::ftruncate(fd, len as libc::off_t) != 0 {
                 libc::close(fd);
                 return None;
             }
@@ -68,7 +83,7 @@ impl Shared {
                 libc::close(fd);
                 return None;
             }
-            Some(Shared { fd, base: base as *mut u8, len })
+            Some(Shared { fd, base: base as *mut u8, len, punch_holes })
         }
     }
 
@@ -278,14 +293,25 @@ impl PhysicalMemory {
     /// every page a game reserves resident.
     pub fn zero(&mut self, paddr: u32, size: u32) -> bool {
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if let Some((fd, offset)) = self.backing(paddr, size) {
-            const PAGE: u64 = 0x1000;
-            let (start, end) = (offset.next_multiple_of(PAGE), (offset + size as u64) / PAGE * PAGE);
-            // SAFETY: a range of the file the memories are in, which every
-            // view of them then reads as zeros
-            if end > start && unsafe { libc::fallocate(fd, libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, start as libc::off_t, (end - start) as libc::off_t) } == 0 {
-                let (head, tail) = ((start - offset) as u32, (offset + size as u64 - end) as u32);
-                return self.fill(paddr, head) && self.fill(paddr + size - tail, tail);
+        if self.shared.as_ref().is_some_and(|shared| shared.punch_holes) {
+            if let Some((fd, offset)) = self.backing(paddr, size) {
+                const PAGE: u64 = 0x1000;
+                let (start, end) = (offset.next_multiple_of(PAGE), (offset + size as u64) / PAGE * PAGE);
+                // SAFETY: a range of the file the memories are in, which every
+                // view of them then reads as zeros
+                if end > start
+                    && unsafe {
+                        libc::fallocate(
+                            fd,
+                            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                            start as libc::off_t,
+                            (end - start) as libc::off_t,
+                        )
+                    } == 0
+                {
+                    let (head, tail) = ((start - offset) as u32, (offset + size as u64 - end) as u32);
+                    return self.fill(paddr, head) && self.fill(paddr + size - tail, tail);
+                }
             }
         }
         self.fill(paddr, size)
@@ -312,7 +338,7 @@ mod tests {
         let base = FCRAM_PADDR + 0x10_0000;
         phys.host_slice_mut(base, 0x5000).unwrap().fill(0xAB);
         assert!(phys.zero(base + 0x0800, 0x3000));
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
         if let Some((fd, offset)) = phys.backing(base, 0x5000) {
             // the two whole pages inside are a hole in the file again, until
             // something touches them

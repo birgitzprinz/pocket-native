@@ -9,6 +9,8 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.net.Uri;
 import android.os.IBinder;
+import android.os.Build;
+import android.os.Environment;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
@@ -87,7 +89,11 @@ public final class Builder extends Service {
                 .setContentIntent(open)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true);
-        startForeground(SHOWN, shown.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(SHOWN, shown.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+        } else {
+            startForeground(SHOWN, shown.build());
+        }
         String keys = intent.getStringExtra("keys");
         int jobs = intent.getIntExtra("jobs", 1);
         precache = intent.getBooleanExtra("precache", true);
@@ -335,6 +341,22 @@ public final class Builder extends Service {
     /** the build's log copied into Downloads as pocket-native-build.log, to send from there. */
     private void shareLog(File built) {
         if (!built.isFile()) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT < 29) {
+            File downloads = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+            if (downloads == null || (!downloads.isDirectory() && !downloads.mkdirs())) {
+                return;
+            }
+            try (InputStream in = new java.io.FileInputStream(built);
+                 OutputStream out = new FileOutputStream(new File(downloads, "pocket-native-build.log"))) {
+                byte[] buffer = new byte[1 << 16];
+                int read;
+                while ((read = in.read(buffer)) > 0) {
+                    out.write(buffer, 0, read);
+                }
+            } catch (IOException ignored) {
+            }
             return;
         }
         android.content.ContentResolver resolver = getContentResolver();

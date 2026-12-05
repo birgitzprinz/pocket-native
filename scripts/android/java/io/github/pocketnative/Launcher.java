@@ -1393,9 +1393,11 @@ public final class Launcher extends Activity {
     private void copyLogs() {
         new Thread(() -> {
             StringBuilder text = new StringBuilder("Pocket Native " + version() + ", " + Build.MANUFACTURER + " " + Build.MODEL + ", Android " + Build.VERSION.RELEASE + "\n");
-            for (android.app.ApplicationExitInfo exit : getSystemService(ActivityManager.class).getHistoricalProcessExitReasons(null, 0, 10)) {
-                text.append(exit.getProcessName()).append(" ended ").append(new java.util.Date(exit.getTimestamp())).append(", reason ").append(exit.getReason())
-                        .append(", status ").append(exit.getStatus()).append(", ").append(exit.getDescription()).append('\n');
+            if (Build.VERSION.SDK_INT >= 30) {
+                for (android.app.ApplicationExitInfo exit : getSystemService(ActivityManager.class).getHistoricalProcessExitReasons(null, 0, 10)) {
+                    text.append(exit.getProcessName()).append(" ended ").append(new java.util.Date(exit.getTimestamp())).append(", reason ").append(exit.getReason())
+                            .append(", status ").append(exit.getStatus()).append(", ").append(exit.getDescription()).append('\n');
+                }
             }
             File last = null;
             for (File volume : volumes()) {
@@ -1425,24 +1427,35 @@ public final class Launcher extends Activity {
             }
             String said;
             try {
-                android.content.ContentResolver resolver = getContentResolver();
-                Uri downloads = android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI;
-                try {
-                    resolver.delete(downloads, android.provider.MediaStore.MediaColumns.DISPLAY_NAME + "=?", new String[] {"pocket-native-logs.txt"});
-                } catch (SecurityException ignored) {
-                    // one an earlier install left, which stays beside the new one
+                if (Build.VERSION.SDK_INT < 29) {
+                    File downloads = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                    if (downloads == null || (!downloads.isDirectory() && !downloads.mkdirs())) {
+                        throw new IOException("could not open the app's Downloads folder");
+                    }
+                    try (OutputStream out = new FileOutputStream(new File(downloads, "pocket-native-logs.txt"))) {
+                        out.write(text.toString().getBytes(StandardCharsets.UTF_8));
+                    }
+                    said = "Logs copied to the app's Downloads folder";
+                } else {
+                    android.content.ContentResolver resolver = getContentResolver();
+                    Uri downloads = android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+                    try {
+                        resolver.delete(downloads, android.provider.MediaStore.MediaColumns.DISPLAY_NAME + "=?", new String[] {"pocket-native-logs.txt"});
+                    } catch (SecurityException ignored) {
+                        // one an earlier install left, which stays beside the new one
+                    }
+                    android.content.ContentValues values = new android.content.ContentValues();
+                    values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "pocket-native-logs.txt");
+                    values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+                    Uri copy = resolver.insert(downloads, values);
+                    if (copy == null) {
+                        throw new IOException("Downloads took no new file");
+                    }
+                    try (OutputStream out = resolver.openOutputStream(copy)) {
+                        out.write(text.toString().getBytes(StandardCharsets.UTF_8));
+                    }
+                    said = last == null ? "No game log yet, Android's notes copied to Downloads" : "Logs copied to Downloads as pocket-native-logs.txt";
                 }
-                android.content.ContentValues values = new android.content.ContentValues();
-                values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "pocket-native-logs.txt");
-                values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "text/plain");
-                Uri copy = resolver.insert(downloads, values);
-                if (copy == null) {
-                    throw new IOException("Downloads took no new file");
-                }
-                try (OutputStream out = resolver.openOutputStream(copy)) {
-                    out.write(text.toString().getBytes(StandardCharsets.UTF_8));
-                }
-                said = last == null ? "No game log yet, Android's notes copied to Downloads" : "Logs copied to Downloads as pocket-native-logs.txt";
             } catch (IOException e) {
                 said = "Could not copy the logs, " + e.getMessage();
             }
