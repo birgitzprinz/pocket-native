@@ -1,7 +1,8 @@
 #!/bin/bash
 # build.sh [--out dir] [--test]: builds Pocket Native's Android app,
 # pocket-native.apk in the output directory (build/ by default), inside a
-# container (podman or docker). --test makes io.github.pocketnative.test,
+# container (podman or docker). On Windows, use build.ps1 instead; it uses
+# the same container. --test makes io.github.pocketnative.test,
 # signed with a test key, which installs beside the real app. The real app is
 # signed with the keystore in KEYSTORE (its password in KEYSTORE_PASS), kept
 # by whoever releases it. LLVM_ZIP names the compiler the app builds games
