@@ -7,7 +7,7 @@ ARG NDK_VERSION=r27c
 # Android 9, using memfd_create when allowed and ASharedMemory otherwise.
 ARG ANDROID_API=28
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        gcc g++ libc6-dev make pkg-config ca-certificates curl unzip zip python3 python3-pip openjdk-17-jdk-headless \
+        gcc g++ libc6-dev make pkg-config cmake ninja-build patch xz-utils ca-certificates curl unzip zip python3 python3-pip openjdk-17-jdk-headless \
     && rm -rf /var/lib/apt/lists/* \
     && pip3 install --no-cache-dir pycryptodomex
 RUN curl -sSfL "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip" -o /tmp/ndk.zip \

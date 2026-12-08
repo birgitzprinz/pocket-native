@@ -18,6 +18,7 @@ shift
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 jobs=${JOBS:-$(nproc)}
 version=18.1.8
+api=${ANDROID_API:-28}
 src="$out/src/llvm-project-$version.src"
 mkdir -p "$out/dl"
 
@@ -89,7 +90,7 @@ for target in "$@"; do
         # and tuned for the big cores a phone needs to build at all, still
         # running on any ARMv8, as an allowed Exynos 9810's M3 is
         cmake -B "$out/build-android" "${common[@]}" "${cross[@]}" -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DANDROID_STL=c++_static -DLLVM_HOST_TRIPLE=aarch64-linux-android \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-$api -DANDROID_STL=c++_static -DLLVM_HOST_TRIPLE=aarch64-linux-android \
             -DLLVM_ENABLE_LTO=Thin -DLLVM_PARALLEL_LINK_JOBS=1 -DCMAKE_C_FLAGS=-mtune=cortex-a76 -DCMAKE_CXX_FLAGS=-mtune=cortex-a76 >/dev/null
         ninja -C "$out/build-android" -j "$jobs" llvm-driver
         "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" -o "$out/build-android/llvm.stripped" "$out/build-android/bin/llvm"

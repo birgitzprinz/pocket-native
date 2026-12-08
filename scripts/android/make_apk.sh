@@ -27,8 +27,17 @@ sed -e "s|@PACKAGE@|$package|" -e "s|@VERSION_CODE@|$code|" -e "s|@VERSION@|$ver
 
 "$BUILD_TOOLS_BIN/aapt2" compile --dir "$here/res" -o "$work/res.zip"
 "$BUILD_TOOLS_BIN/aapt2" link -o "$work/unaligned.apk" --manifest "$work/AndroidManifest.xml" -I "$ANDROID_JAR" -A "$assets" "$work/res.zip"
+llvm=$(sed -n 's/.*String LLVM = "\(.*\)";/\1/p' "$here/java/io/github/pocketnative/Builder.java")
+compiler="$assets/llvm-$llvm-android.zip"
+[ -s "$compiler" ] || { echo "missing source-built compiler archive: $compiler"; exit 1; }
+unzip -tq "$compiler" >/dev/null || { echo "invalid compiler archive: $compiler"; exit 1; }
+llvm_sha256=$(sha256sum "$compiler" | cut -c1-64)
 mkdir -p "$work/classes" "$work/dex"
-mapfile -t sources < <(find "$here/java" -name '*.java')
+cp -R "$here/java" "$work/java"
+builder="$work/java/io/github/pocketnative/Builder.java"
+sed -i -E "s/(LLVM_SHA256 = \")[0-9a-f]{64}(\";)/\1$llvm_sha256\2/" "$builder"
+grep -Fq "LLVM_SHA256 = \"$llvm_sha256\";" "$builder" || { echo "could not set the compiler checksum in Builder.java"; exit 1; }
+mapfile -t sources < <(find "$work/java" -name '*.java')
 javac -nowarn --release 11 -classpath "$ANDROID_JAR" -d "$work/classes" "${sources[@]}"
 mapfile -t classes < <(find "$work/classes" -name '*.class')
 "$BUILD_TOOLS_BIN/d8" --min-api 28 --lib "$ANDROID_JAR" --output "$work/dex" "${classes[@]}"

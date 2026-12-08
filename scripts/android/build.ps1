@@ -1,12 +1,11 @@
-# build.ps1 [-Out dir] [-Test] [-LlvmZip file]: PowerShell counterpart to
+# build.ps1 [-Out dir] [-Test]: PowerShell counterpart to
 # build.sh. Uses the same Docker/Podman image and scripts/android/Containerfile.
 # -Test builds io.github.pocketnative.test with a test key; otherwise set
 # KEYSTORE to the release keystore. KEYSTORE_PASS defaults to "android".
-# LlvmZip or LLVM_ZIP names llvm-<version>-android.zip from kit/build-llvm.sh.
+# The Android compiler is built from source in the container, targeting Android 9.
 param(
     [string]$Out = "",
-    [switch]$Test,
-    [string]$LlvmZip = ""
+    [switch]$Test
 )
 $ErrorActionPreference = "Stop"
 
@@ -24,25 +23,6 @@ New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $Out = (Resolve-Path -LiteralPath $Out).Path
 $work = Join-Path $Out ".work-android"
 New-Item -ItemType Directory -Force -Path $work | Out-Null
-
-$builder = Get-Content -LiteralPath (Join-Path $repo "scripts\android\java\io\github\pocketnative\Builder.java") -Raw
-if ($builder -notmatch 'static final String LLVM = "([^"]+)"') {
-    throw "Could not read the LLVM version from Builder.java."
-}
-$llvmVersion = $Matches[1]
-if ($builder -notmatch 'LLVM_SHA256 = "([0-9a-fA-F]{64})"') {
-    throw "Could not read the LLVM checksum from Builder.java."
-}
-$llvmHash = $Matches[1].ToLowerInvariant()
-if (-not $LlvmZip) { $LlvmZip = $env:LLVM_ZIP }
-if (-not $LlvmZip -or -not (Test-Path -LiteralPath $LlvmZip -PathType Leaf)) {
-    throw "Set LLVM_ZIP or -LlvmZip to llvm-$llvmVersion-android.zip, made by kit/build-llvm.sh android."
-}
-$LlvmZip = (Resolve-Path -LiteralPath $LlvmZip).Path
-if ((Get-FileHash -Algorithm SHA256 -LiteralPath $LlvmZip).Hash.ToLowerInvariant() -ne $llvmHash) {
-    throw "$LlvmZip isn't the compiler Builder.java expects (LLVM_SHA256)."
-}
-Copy-Item -LiteralPath $LlvmZip -Destination (Join-Path $work "llvm-$llvmVersion-android.zip") -Force
 
 $engineCommand = Get-Command podman.exe -ErrorAction SilentlyContinue
 if (-not $engineCommand) { $engineCommand = Get-Command docker.exe -ErrorAction SilentlyContinue }

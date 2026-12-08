@@ -53,8 +53,8 @@ public final class Builder extends Service {
     private static native String build(String[] paths, int jobs, boolean precache, Builder listener);
 
     static final String LLVM = "18.1.8";
-    /** the zip's SHA-256, it being a program the app runs, packed in the app. */
-    private static final String LLVM_SHA256 = "081ace64ec1d34f510e39cac291d2a42f6bfe98e775d0bff76002d3d3b876614";
+    /** set by make_apk.sh to the SHA-256 of the compiler packed in the app. */
+    private static final String LLVM_SHA256 = "0000000000000000000000000000000000000000000000000000000000000000";
     private static final String CHANNEL = "build";
     private static final int SHOWN = 1;
     private static final long LOG_LIMIT = 4 << 20;

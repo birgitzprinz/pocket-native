@@ -5,6 +5,12 @@
 set -euo pipefail
 out="$1" keystore="$2" package="${3:-io.github.pocketnative}"
 cd /src
+llvm=$(sed -n 's/.*String LLVM = "\(.*\)";/\1/p' scripts/android/java/io/github/pocketnative/Builder.java)
+compiler_dir=/work/llvm-build
+compiler="$compiler_dir/llvm-$llvm-android.zip"
+echo "== building Android compiler from source, LLVM $llvm"
+JOBS=2 ANDROID_NDK="$ANDROID_NDK_HOME" bash kit/build-llvm.sh "$compiler_dir" android
+[ -s "$compiler" ] || { echo "the LLVM build did not produce $compiler"; exit 1; }
 cargo build --release --locked --target aarch64-linux-android -p pocket-native-android
 "$NDK_BIN/llvm-strip" -o /work/libpocketnative.so "$CARGO_TARGET_DIR/aarch64-linux-android/release/libpocketnative.so"
 # the titles: profiles, and the overrides and shader lists a game built
@@ -15,7 +21,7 @@ cp -r titles /work/assets/
 python3 tools/third_party.py /work/assets/THIRD_PARTY_LICENSES.txt pocket-native-android aarch64-linux-android >/dev/null
 cp LICENSE CREDITS.md assets/fonts/OFL.txt /work/assets/
 # the compiler a game is built with on the phone
-cp /work/llvm-*-android.zip /work/assets/
+cp "$compiler" /work/assets/
 label="Pocket Native"
 [ "$package" = io.github.pocketnative ] || label="Pocket Native (test)"
 bash scripts/android/make_apk.sh "$package" "$label" /work/libpocketnative.so /work/assets "$out" "$keystore"
