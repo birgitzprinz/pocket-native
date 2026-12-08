@@ -9,12 +9,23 @@ param(
 )
 $ErrorActionPreference = "Stop"
 
-function Invoke-ContainerEngine([string[]]$Arguments) {
-    & $script:engine @Arguments 2>&1 | Out-Host
-    $exitCode = $LASTEXITCODE
-    if ($exitCode -ne 0) {
+function Invoke-ContainerEngine([string[]]$Arguments, [switch]$Quiet, [switch]$AllowFailure) {
+    $previousErrorActionPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        if ($Quiet) {
+            & $script:engine @Arguments *> $null
+        } else {
+            & $script:engine @Arguments 2>&1 | Out-Host
+        }
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
+    if ($exitCode -ne 0 -and -not $AllowFailure) {
         throw "'$script:engine' failed with exit code $exitCode."
     }
+    return $exitCode
 }
 
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\..")).Path
@@ -28,16 +39,16 @@ $engineCommand = Get-Command podman.exe -ErrorAction SilentlyContinue
 if (-not $engineCommand) { $engineCommand = Get-Command docker.exe -ErrorAction SilentlyContinue }
 if (-not $engineCommand) { throw "The Android build needs Docker Desktop or Podman." }
 $script:engine = $engineCommand.Source
-$null = & $script:engine info 2>&1
-if ($LASTEXITCODE -ne 0) {
+$engineExitCode = Invoke-ContainerEngine -Arguments @("info") -Quiet -AllowFailure
+if ($engineExitCode -ne 0) {
     throw "$($engineCommand.Name) is not running. Start it, then run this script again."
 }
 
 $containerfile = Join-Path $repo "scripts\android\Containerfile"
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $containerfile).Hash.ToLowerInvariant().Substring(0, 12)
 $image = "pocket-native-android:$hash"
-$null = & $script:engine image inspect $image 2>&1
-if ($LASTEXITCODE -ne 0) {
+$imageExitCode = Invoke-ContainerEngine -Arguments @("image", "inspect", $image) -Quiet -AllowFailure
+if ($imageExitCode -ne 0) {
     Write-Host "== making the Android build container, once (the NDK is about 1 GB)"
     Invoke-ContainerEngine -Arguments @(
         "build", "-f", $containerfile, "-t", $image, (Join-Path $repo "scripts\android")
