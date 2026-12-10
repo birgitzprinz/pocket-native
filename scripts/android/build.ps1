@@ -72,7 +72,7 @@ if ($Test) {
     $keyDirectory = Split-Path -Parent $keystore
     $keyName = [IO.Path]::GetFileName($keystore)
     $mounts += @("--mount", "type=bind,source=$keyDirectory,target=/keys,readonly")
-    $insideArgs = @("/out/pocket-native.apk", "/keys/$keyName")
+    $insideArgs = @("/out/pocket-native.apk", "/keys/$keyName", "io.github.pocketnative")
 }
 if ($PlayerOnly) { $insideArgs += "player-only" }
 

@@ -36,7 +36,7 @@ if [ $test = 1 ]; then
 else
     [ -n "${KEYSTORE:-}" ] && [ -f "$KEYSTORE" ] || { echo "KEYSTORE names the release keystore; --test builds without it"; exit 2; }
     mounts+=(-v "$(dirname "$(realpath "$KEYSTORE")"):/keys")
-    args=(/out/pocket-native.apk "/keys/$(basename "$KEYSTORE")")
+    args=(/out/pocket-native.apk "/keys/$(basename "$KEYSTORE")" io.github.pocketnative)
 fi
 if [ $player_only = 1 ]; then args+=(player-only); fi
 "$engine" run --rm "${user[@]}" "${mounts[@]}" -e CARGO_HOME=/work/cargo -e CARGO_TARGET_DIR=/work/target -e HOME=/work \
