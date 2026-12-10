@@ -12,10 +12,14 @@ publish = false
 name = "pocketnative"
 crate-type = ["cdylib"]
 
+[features]
+default = ["phone-builder"]
+phone-builder = ["dep:recomp3ds"]
+
 [target.'cfg(target_os = "android")'.dependencies]
 pocket-native = { path = "../frontend" }
 # building a game on the phone
-recomp3ds = { path = "../recompiler", default-features = false }
+recomp3ds = { path = "../recompiler", default-features = false, optional = true }
 zakuro-gpu.workspace = true
 log.workspace = true
 android-activity = { version = "0.6.1", features = ["native-activity"] }

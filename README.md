@@ -247,6 +247,34 @@ much for a handheld with 1 GB.
 | `scripts/` | The kit's build scripts (`build.sh`, `build.ps1`, `container/`), the Android build (`android/`) and what runs on the handheld (`device/`) |
 | `tools/` | Build helpers: title IDs, `.cia` and `.3ds` decryption, the system font, licenses |
 
+### Building the Android app
+
+The Android build normally includes LLVM and the on-phone game builder. To
+make a smaller player-only APK without compiling LLVM, build games on a PC
+with the kit's **Build games only** option, then add the resulting game
+folders in the app. The player-only APK omits the on-phone **Build games**
+button and service.
+
+On Windows, with Docker Desktop or Podman running:
+
+```powershell
+scripts\android\build.ps1 -Test -PlayerOnly
+```
+
+On Linux:
+
+```bash
+scripts/android/build.sh --test --player-only
+```
+
+Both commands produce `build/pocket-native-test.apk`, signed with a test
+key. For a production-signed APK, omit `-Test` or `--test` and set
+`KEYSTORE` to your release keystore (and `KEYSTORE_PASS` to its password)
+before running the corresponding command with `-PlayerOnly` or
+`--player-only`. The Android build still uses Docker or Podman, the NDK and
+SDK, and compiles the app's native runtime; player-only skips the LLVM
+compiler build.
+
 Pocket Native builds and runs on a Linux PC too, with Mesa's OpenGL ES:
 
 ```bash

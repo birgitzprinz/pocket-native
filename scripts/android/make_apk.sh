@@ -10,7 +10,8 @@
 # all. KEYSTORE_PASS is its password, "android" for a test key.
 set -euo pipefail
 
-package="$1" label="$2" engine="$3" assets="$4" out="$5" keystore="$6"
+package="$1" label="$2" engine="$3" assets="$4" out="$5" keystore="$6" variant="${7:-full}"
+[ "$variant" = full ] || [ "$variant" = player-only ] || { echo "unknown Android build variant: $variant"; exit 2; }
 pass="${KEYSTORE_PASS:-android}"
 here="$(cd "$(dirname "$0")" && pwd)"
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$here/../../Cargo.toml" | head -1)
@@ -26,17 +27,30 @@ sed -e "s|@PACKAGE@|$package|" -e "s|@VERSION_CODE@|$code|" -e "s|@VERSION@|$ver
     "$here/AndroidManifest.xml" > "$work/AndroidManifest.xml"
 
 "$BUILD_TOOLS_BIN/aapt2" compile --dir "$here/res" -o "$work/res.zip"
+builder_permissions=
+builder_service=
+player_only=false
+if [ "$variant" = full ]; then
+    builder_permissions='<uses-permission android:name="android.permission.FOREGROUND_SERVICE" /><uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" /><uses-permission android:name="android.permission.POST_NOTIFICATIONS" /><uses-permission android:name="android.permission.WAKE_LOCK" />'
+    builder_service='<service android:name="io.github.pocketnative.Builder" android:exported="false" android:process=":builder" android:foregroundServiceType="dataSync" />'
+    llvm=$(sed -n 's/.*String LLVM = "\(.*\)";/\1/p' "$here/java/io/github/pocketnative/Builder.java")
+    compiler="$assets/llvm-$llvm-android.zip"
+    [ -s "$compiler" ] || { echo "missing source-built compiler archive: $compiler"; exit 1; }
+    unzip -tq "$compiler" >/dev/null || { echo "invalid compiler archive: $compiler"; exit 1; }
+    llvm_sha256=$(sha256sum "$compiler" | cut -c1-64)
+else
+    player_only=true
+fi
+sed -i -e "s|@BUILDER_PERMISSIONS@|$builder_permissions|" -e "s|@BUILDER_SERVICE@|$builder_service|" "$work/AndroidManifest.xml"
 "$BUILD_TOOLS_BIN/aapt2" link -o "$work/unaligned.apk" --manifest "$work/AndroidManifest.xml" -I "$ANDROID_JAR" -A "$assets" "$work/res.zip"
-llvm=$(sed -n 's/.*String LLVM = "\(.*\)";/\1/p' "$here/java/io/github/pocketnative/Builder.java")
-compiler="$assets/llvm-$llvm-android.zip"
-[ -s "$compiler" ] || { echo "missing source-built compiler archive: $compiler"; exit 1; }
-unzip -tq "$compiler" >/dev/null || { echo "invalid compiler archive: $compiler"; exit 1; }
-llvm_sha256=$(sha256sum "$compiler" | cut -c1-64)
 mkdir -p "$work/classes" "$work/dex"
 cp -R "$here/java" "$work/java"
-builder="$work/java/io/github/pocketnative/Builder.java"
-sed -i -E "s/(LLVM_SHA256 = \")[0-9a-f]{64}(\";)/\1$llvm_sha256\2/" "$builder"
-grep -Fq "LLVM_SHA256 = \"$llvm_sha256\";" "$builder" || { echo "could not set the compiler checksum in Builder.java"; exit 1; }
+if [ "$variant" = full ]; then
+    builder="$work/java/io/github/pocketnative/Builder.java"
+    sed -i -E "s/(LLVM_SHA256 = \")[0-9a-f]{64}(\";)/\1$llvm_sha256\2/" "$builder"
+    grep -Fq "LLVM_SHA256 = \"$llvm_sha256\";" "$builder" || { echo "could not set the compiler checksum in Builder.java"; exit 1; }
+fi
+printf 'package io.github.pocketnative;\nfinal class BuildConfig { static final boolean PLAYER_ONLY = %s; }\n' "$player_only" > "$work/java/io/github/pocketnative/BuildConfig.java"
 mapfile -t sources < <(find "$work/java" -name '*.java')
 javac -nowarn --release 11 -classpath "$ANDROID_JAR" -d "$work/classes" "${sources[@]}"
 mapfile -t classes < <(find "$work/classes" -name '*.class')

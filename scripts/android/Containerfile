@@ -10,7 +10,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
         gcc g++ libc6-dev make pkg-config cmake ninja-build patch xz-utils ca-certificates curl unzip zip python3 python3-pip openjdk-17-jdk-headless \
     && rm -rf /var/lib/apt/lists/* \
     && pip3 install --no-cache-dir pycryptodomex
-RUN curl -sSfL "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip" -o /tmp/ndk.zip \
+RUN curl --http1.1 --retry 5 --retry-all-errors -sSfL "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip" -o /tmp/ndk.zip \
     && unzip -q /tmp/ndk.zip -d /opt \
     && mv "/opt/android-ndk-${NDK_VERSION}" /opt/ndk \
     && rm /tmp/ndk.zip

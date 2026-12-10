@@ -26,7 +26,7 @@ jobs:
       - name: build pocket-native-android for aarch64-linux-android
         run: |
           bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/aarch64-linux-android30-clang"
-          export CC_aarch64_linux_android="$bin/aarch64-linux-android30-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/aarch64-linux-android28-clang"
+          export CC_aarch64_linux_android="$bin/aarch64-linux-android28-clang"
           export AR_aarch64_linux_android="$bin/llvm-ar"
           cargo build --release --locked --target aarch64-linux-android -p pocket-native-android

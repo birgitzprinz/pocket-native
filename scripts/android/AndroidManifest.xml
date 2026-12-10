@@ -16,12 +16,7 @@
     <!-- Update: the latest release from GitHub, installed after asking -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
-    <!-- building a game on the phone: a service kept up while it builds,
-         its progress in a notification -->
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    @BUILDER_PERMISSIONS@
 
     <application
         android:label="@LABEL@"
@@ -51,10 +46,6 @@
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density">
             <meta-data android:name="android.app.lib_name" android:value="pocketnative" />
         </activity>
-        <service
-            android:name="io.github.pocketnative.Builder"
-            android:exported="false"
-            android:process=":builder"
-            android:foregroundServiceType="dataSync" />
+        @BUILDER_SERVICE@
     </application>
 </manifest>

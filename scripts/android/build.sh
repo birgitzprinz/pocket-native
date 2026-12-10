@@ -1,20 +1,22 @@
 #!/bin/bash
-# build.sh [--out dir] [--test]: builds Pocket Native's Android app,
+# build.sh [--out dir] [--test] [--player-only]: builds Pocket Native's Android app,
 # pocket-native.apk in the output directory (build/ by default), inside a
 # container (podman or docker). On Windows, use build.ps1 instead; it uses
 # the same container. --test makes io.github.pocketnative.test,
 # signed with a test key, which installs beside the real app. The real app is
 # signed with the keystore in KEYSTORE (its password in KEYSTORE_PASS), kept
 # by whoever releases it. The Android compiler is built from source in the
-# container, targeting Android 9.
+# container, targeting Android 9. --player-only skips the LLVM compiler and
+# the on-phone game builder; games must be built on a PC.
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
-out="$repo/build" test=0
+out="$repo/build" test=0 player_only=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) out="$(realpath -m "$2")"; shift 2 ;;
         --test) test=1; shift ;;
+        --player-only) player_only=1; shift ;;
         -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
         *) echo "unknown option $1"; exit 2 ;;
     esac
@@ -36,6 +38,7 @@ else
     mounts+=(-v "$(dirname "$(realpath "$KEYSTORE")"):/keys")
     args=(/out/pocket-native.apk "/keys/$(basename "$KEYSTORE")")
 fi
+if [ $player_only = 1 ]; then args+=(player-only); fi
 "$engine" run --rm "${user[@]}" "${mounts[@]}" -e CARGO_HOME=/work/cargo -e CARGO_TARGET_DIR=/work/target -e HOME=/work \
     -e KEYSTORE_PASS="${KEYSTORE_PASS:-android}" "$image" bash /src/scripts/android/inside.sh "${args[@]}"
 echo "== $out/$(basename "${args[0]}")"

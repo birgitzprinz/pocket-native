@@ -17,6 +17,7 @@
 
 #![cfg(target_os = "android")]
 
+#[cfg(feature = "phone-builder")]
 mod builder;
 
 use std::ffi::c_void;

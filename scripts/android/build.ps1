@@ -1,11 +1,13 @@
-# build.ps1 [-Out dir] [-Test]: PowerShell counterpart to
+# build.ps1 [-Out dir] [-Test] [-PlayerOnly]: PowerShell counterpart to
 # build.sh. Uses the same Docker/Podman image and scripts/android/Containerfile.
 # -Test builds io.github.pocketnative.test with a test key; otherwise set
 # KEYSTORE to the release keystore. KEYSTORE_PASS defaults to "android".
-# The Android compiler is built from source in the container, targeting Android 9.
+# -PlayerOnly skips the LLVM build and on-phone builder; build games on a PC.
+# The full Android compiler build targets Android 9.
 param(
     [string]$Out = "",
-    [switch]$Test
+    [switch]$Test,
+    [switch]$PlayerOnly
 )
 $ErrorActionPreference = "Stop"
 
@@ -72,6 +74,7 @@ if ($Test) {
     $mounts += @("--mount", "type=bind,source=$keyDirectory,target=/keys,readonly")
     $insideArgs = @("/out/pocket-native.apk", "/keys/$keyName")
 }
+if ($PlayerOnly) { $insideArgs += "player-only" }
 
 $pass = $env:KEYSTORE_PASS
 if (-not $pass) { $pass = "android" }

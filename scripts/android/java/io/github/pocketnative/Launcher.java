@@ -108,8 +108,10 @@ public final class Launcher extends Activity {
         bar.setPadding(dp(8), dp(8), dp(8), dp(8));
         bar.addView(button("Update", v -> update()), weight());
         bar.addView(button("Add game", v -> addGame()), weight());
-        buildButton = button("Build games", v -> buildGames());
-        bar.addView(buildButton, weight());
+        if (!BuildConfig.PLAYER_ONLY) {
+            buildButton = button("Build games", v -> buildGames());
+            bar.addView(buildButton, weight());
+        }
         deviceButton = button("Device", v -> showDevice(devicePage.getVisibility() != View.VISIBLE));
         bar.addView(deviceButton, weight());
         root.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -128,7 +130,9 @@ public final class Launcher extends Activity {
         root.addView(body, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
         empty = new TextView(this);
-        empty.setText("No games yet. Add game builds one on this phone from your own ROM, or adds a folder or pack file that Pocket Native's kit built on a PC.");
+        empty.setText(BuildConfig.PLAYER_ONLY
+                ? "No games yet. Build games on a PC with Pocket Native's kit, then add the game folder here."
+                : "No games yet. Add game builds one on this phone from your own ROM, or adds a folder or pack file that Pocket Native's kit built on a PC.");
         empty.setTextColor(0xFFBBBBBB);
         empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         empty.setPadding(dp(16), dp(24), dp(16), dp(16));
