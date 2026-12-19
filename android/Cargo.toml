@@ -14,13 +14,15 @@ crate-type = ["cdylib"]
 
 [features]
 default = ["phone-builder"]
-phone-builder = ["dep:recomp3ds"]
+phone-builder = ["dep:recomp3ds", "dep:zakuro-fs", "dep:ruzstd"]
 
 [target.'cfg(target_os = "android")'.dependencies]
 pocket-native = { path = "../frontend" }
 # building a game on the phone
 recomp3ds = { path = "../recompiler", default-features = false, optional = true }
-zakuro-gpu.workspace = true
+zakuro-fs = { workspace = true, optional = true }
+ruzstd = { version = "0.8", optional = true }
+zakuro-gpu = { workspace = true, features = ["vulkan"] }
 log.workspace = true
 android-activity = { version = "0.6.1", features = ["native-activity"] }
 jni = "0.21"

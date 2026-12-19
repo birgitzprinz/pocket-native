@@ -4,6 +4,7 @@
 # KEYSTORE to the release keystore. KEYSTORE_PASS defaults to "android".
 # -PlayerOnly skips the LLVM build and on-phone builder; build games on a PC.
 # The full Android compiler build targets Android 9.
+# TURNIP_PACK and ADRENOTOOLS name the files from kit/build-turnip.sh.
 param(
     [string]$Out = "",
     [switch]$Test,
@@ -36,6 +37,35 @@ New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $Out = (Resolve-Path -LiteralPath $Out).Path
 $work = Join-Path $Out ".work-android"
 New-Item -ItemType Directory -Force -Path $work | Out-Null
+
+$drivers = Join-Path $repo "android\app\java\io\github\pocketnative\Drivers.java"
+$turnip = (Select-String -LiteralPath $drivers -Pattern 'String TURNIP = "([^"]+)"').Matches.Groups[1].Value
+$turnipHash = (Select-String -LiteralPath $drivers -Pattern 'TURNIP_SHA256 = "([^"]+)"').Matches.Groups[1].Value
+if (-not $env:TURNIP_PACK -or -not (Test-Path -LiteralPath $env:TURNIP_PACK -PathType Leaf)) {
+    throw "TURNIP_PACK names pocket-native-turnip-$turnip.zip, made by kit/build-turnip.sh."
+}
+if ((Get-FileHash -Algorithm SHA256 -LiteralPath $env:TURNIP_PACK).Hash.ToLowerInvariant() -ne $turnipHash) {
+    throw "$env:TURNIP_PACK isn't the Turnip Drivers.java expects (TURNIP_SHA256)."
+}
+Copy-Item -LiteralPath $env:TURNIP_PACK -Destination (Join-Path $work "turnip.zip") -Force
+
+if (-not $env:ADRENOTOOLS) {
+    throw "ADRENOTOOLS names libadrenotools' folder from kit/build-turnip.sh."
+}
+foreach ($relative in @(
+    "lib\libadrenotools.a",
+    "lib\liblinkernsbypass.a",
+    "hooks\arm64-v8a\libhook_impl.so",
+    "hooks\arm64-v8a\libmain_hook.so"
+)) {
+    if (-not (Test-Path -LiteralPath (Join-Path $env:ADRENOTOOLS $relative) -PathType Leaf)) {
+        throw "ADRENOTOOLS is missing $relative."
+    }
+}
+$adrenotools = Join-Path $work "adrenotools"
+New-Item -ItemType Directory -Force -Path $adrenotools | Out-Null
+Copy-Item -LiteralPath (Join-Path $env:ADRENOTOOLS "lib") -Destination $adrenotools -Recurse -Force
+Copy-Item -LiteralPath (Join-Path $env:ADRENOTOOLS "hooks") -Destination $adrenotools -Recurse -Force
 
 $engineCommand = Get-Command podman.exe -ErrorAction SilentlyContinue
 if (-not $engineCommand) { $engineCommand = Get-Command docker.exe -ErrorAction SilentlyContinue }

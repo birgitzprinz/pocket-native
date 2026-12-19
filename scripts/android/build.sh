@@ -8,6 +8,11 @@
 # by whoever releases it. The Android compiler is built from source in the
 # container, targeting Android 9. --player-only skips the LLVM compiler and
 # the on-phone game builder; games must be built on a PC.
+# TURNIP_PACK names the Vulkan driver it carries, pocket-native-turnip-
+# <version>.zip as adrenotools packs drivers, and ADRENOTOOLS the folder of
+# libadrenotools built for Android that it loads drivers with
+# (lib/libadrenotools.a and liblinkernsbypass.a, and
+# hooks/arm64-v8a/libhook_impl.so and libmain_hook.so).
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -28,6 +33,15 @@ if ! "$engine" image inspect "$image" >/dev/null 2>&1; then
     "$engine" build -f "$repo/scripts/android/Containerfile" -t "$image" "$repo/scripts/android"
 fi
 mkdir -p "$out/.work-android"
+drivers="$repo/android/app/java/io/github/pocketnative/Drivers.java"
+turnip=$(sed -n 's/.*String TURNIP = "\(.*\)";/\1/p' "$drivers")
+sum=$(sed -n 's/.*TURNIP_SHA256 = "\(.*\)";/\1/p' "$drivers")
+[ -n "${TURNIP_PACK:-}" ] && [ -f "$TURNIP_PACK" ] || { echo "TURNIP_PACK names pocket-native-turnip-$turnip.zip, which kit/build-turnip.sh makes"; exit 2; }
+[ "$(sha256sum "$TURNIP_PACK" | cut -c1-64)" = "$sum" ] || { echo "$TURNIP_PACK isn't the Turnip Drivers.java expects (TURNIP_SHA256)"; exit 2; }
+cp "$TURNIP_PACK" "$out/.work-android/turnip.zip"
+[ -n "${ADRENOTOOLS:-}" ] && [ -f "$ADRENOTOOLS/lib/libadrenotools.a" ] && [ -f "$ADRENOTOOLS/lib/liblinkernsbypass.a" ] && [ -f "$ADRENOTOOLS/hooks/arm64-v8a/libhook_impl.so" ] && [ -f "$ADRENOTOOLS/hooks/arm64-v8a/libmain_hook.so" ] || { echo "ADRENOTOOLS names libadrenotools' folder from kit/build-turnip.sh"; exit 2; }
+mkdir -p "$out/.work-android/adrenotools"
+cp -r "$ADRENOTOOLS/lib" "$ADRENOTOOLS/hooks" "$out/.work-android/adrenotools/"
 user=(--user "$(id -u):$(id -g)")
 [ "$(basename "$engine")" = podman ] && user=(--userns=keep-id)
 mounts=(-v "$repo:/src:ro" -v "$out/.work-android:/work" -v "$out:/out")

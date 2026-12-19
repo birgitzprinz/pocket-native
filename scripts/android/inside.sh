@@ -10,9 +10,9 @@ if [ "$variant" = player-only ]; then
     cargo build --release --locked --no-default-features --target aarch64-linux-android -p pocket-native-android
 else
     [ "$variant" = full ] || { echo "unknown Android build variant: $variant"; exit 2; }
-    llvm=$(sed -n 's/.*String LLVM = "\(.*\)";/\1/p' scripts/android/java/io/github/pocketnative/Builder.java)
+    llvm=$(sed -n 's/.*String LLVM = "\(.*\)";/\1/p' android/app/java/io/github/pocketnative/Builder.java)
     compiler_dir=/work/llvm-build
-    compiler="$compiler_dir/llvm-$llvm-android.zip"
+    compiler="$compiler_dir/llvm-$llvm-android.tar.zst"
     echo "== building Android compiler from source, LLVM $llvm"
     JOBS=2 ANDROID_NDK="$ANDROID_NDK_HOME" bash kit/build-llvm.sh "$compiler_dir" android
     [ -s "$compiler" ] || { echo "the LLVM build did not produce $compiler"; exit 1; }
@@ -28,6 +28,18 @@ python3 tools/third_party.py /work/assets/THIRD_PARTY_LICENSES.txt pocket-native
 cp LICENSE CREDITS.md assets/fonts/OFL.txt /work/assets/
 # the compiler a game is built with on the phone
 if [ "$variant" = full ]; then cp "$compiler" /work/assets/; fi
+# the Turnip the app carries and libadrenotools' hooks, which the game
+# unpacks into its own storage when a game draws with them, and
+# libadrenotools as a library the engine opens, only adrenotools_* showing
+mkdir -p /work/assets/drivers/turnip /work/assets/adrenotools
+unzip -q -o /work/turnip.zip meta.json libvulkan_freedreno.so -d /work/assets/drivers/turnip
+cp /work/adrenotools/hooks/arm64-v8a/libhook_impl.so /work/adrenotools/hooks/arm64-v8a/libmain_hook.so /work/assets/adrenotools/
+printf '{ global: adrenotools_*; local: *; };\n' > /work/adrenotools.map
+"$NDK_BIN/aarch64-linux-android${ANDROID_API}-clang++" -shared -o /work/libadrenotools.so -Wl,-soname,libadrenotools.so \
+    -Wl,--version-script,/work/adrenotools.map -Wl,--gc-sections -Wl,-u,adrenotools_open_libvulkan \
+    /work/adrenotools/lib/libadrenotools.a /work/adrenotools/lib/liblinkernsbypass.a -static-libstdc++ -landroid -ldl -llog
+"$NDK_BIN/llvm-strip" --strip-unneeded /work/libadrenotools.so
+cat scripts/android/driver-licenses.txt >> /work/assets/THIRD_PARTY_LICENSES.txt
 label="Pocket Native"
 [ "$package" = io.github.pocketnative ] || label="Pocket Native (test)"
-bash scripts/android/make_apk.sh "$package" "$label" /work/libpocketnative.so /work/assets "$out" "$keystore" "$variant"
+bash scripts/android/make_apk.sh "$package" "$label" /work/libpocketnative.so /work/assets "$out" "$keystore" "$variant" /work/libadrenotools.so
