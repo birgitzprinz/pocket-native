@@ -9,6 +9,7 @@ build/
 *.cia
 *.cxi
 aes_keys.txt
+*.keystore
 .DS_Store
 .old/
 .update/

@@ -1,0 +1,7 @@
+name = "Animal Crossing: New Leaf – Welcome amiibo"
+gles_program_limit = 768
+audio_target_ms = 100
+
+# culling makes the trees flicker
+[advanced]
+cull = false
