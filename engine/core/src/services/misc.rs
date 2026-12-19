@@ -77,36 +77,6 @@ pub fn handle(
             _ => false,
         },
 
-        // -- Wifi connection ------------------------------------------------
-        "ac:u" | "ac:i" => match command {
-            // GetWifiStatus, 0 = not connected, which is the truth.
-            0x000D => {
-                buffer.reply(&mut system.memory, command, &[0]);
-                true
-            }
-            // GetLastErrorCode / GetStatus
-            0x000A | 0x000E => {
-                buffer.reply(&mut system.memory, command, &[0]);
-                true
-            }
-            // CloseAsync and friends still have to signal their event.
-            0x0005 | 0x0008 => {
-                buffer.reply(&mut system.memory, command, &[]);
-                true
-            }
-            // RegisterDisconnectEvent and SetClientVersion
-            0x0030 | 0x0040 => {
-                buffer.reply(&mut system.memory, command, &[]);
-                true
-            }
-            // IsConnected, no
-            0x003E => {
-                buffer.reply(&mut system.memory, command, &[0]);
-                true
-            }
-            _ => false,
-        },
-
         // -- Accounts, background downloads and http ------------------------
         // setting a session up works offline, only its requests need the
         // network
@@ -115,9 +85,18 @@ pub fn handle(
                 buffer.reply(&mut system.memory, command, &[]);
                 true
             }
+            // GetUuid(slot, unique id), the account's UUID, which works
+            // offline: Minecraft panics without one
+            0x000E if service.starts_with("act") => {
+                buffer.reply(&mut system.memory, command, &ACCOUNT_UUID);
+                true
+            }
             _ => false,
         },
 
         _ => false,
     }
 }
+
+/// the one account's UUID, the same on every run.
+const ACCOUNT_UUID: [u32; 4] = [0x5A61_6B75, 0x726F_4000, 0x8000_0000, 0x0000_0001];

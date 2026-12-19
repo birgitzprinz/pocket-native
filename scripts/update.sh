@@ -8,13 +8,14 @@
 {
 set -euo pipefail
 
+unset CDPATH
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 releases="${POCKET_NATIVE_RELEASES:-https://api.github.com/repos/whovian64/pocket-native/releases/latest}"
 check="" out="$repo/build" wait=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --check) check=1; shift ;;
-        --out) out="$(realpath -m "$2")"; shift 2 ;;
+        --out) out="$(mkdir -p "$2" && cd "$2" && pwd -P)"; shift 2 ;;
         --wait) wait=1; shift ;;
         -h|--help) sed -n '2,5p' "$0"; exit 0 ;;
         *) echo "usage: scripts/update.sh [--out dir]"; exit 2 ;;
@@ -67,6 +68,18 @@ else
         mv "$item" "$repo/"
     done
     rm -rf "$work"
+fi
+
+# the release's programs for building without a container, when it has
+# them for this system, else the games build in one
+bin=$(printf %s "$release" | grep -o '"browser_download_url": *"[^"]*/pocket-native-bin-[^"/]*-linux\.tar\.gz"' | head -1 | sed 's/.*: *"\(.*\)"/\1/' || true)
+if [ -d "$repo/bin" ]; then
+    mkdir -p "$repo/.old" && rm -rf "$repo/.old/bin" && mv "$repo/bin" "$repo/.old/"
+fi
+if [ -n "$bin" ]; then
+    echo "== downloading the kit's programs"
+    mkdir "$repo/bin" && curl -fsSL -H "User-Agent: pocket-native" "$bin" | tar xz -C "$repo/bin" ||
+        { rm -rf "$repo/bin"; echo "could not get them, the games build in a container"; }
 fi
 
 # the games already built, built again with the new kit

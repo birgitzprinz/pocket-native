@@ -1,6 +1,8 @@
 //! the audio DSP's voices, which play their buffers, report on them, and
 //! give the mixer what they sound like.
 
+use serde::{Deserialize, Serialize};
+
 use zakuro_cpu::Bus;
 
 use crate::memory::Memory;
@@ -97,14 +99,14 @@ impl SampleMemory for Memory {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Format {
     Pcm8,
     Pcm16,
     Adpcm,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Interpolation {
     /// the firmware's polyphase filter, played as linear.
     Polyphase,
@@ -112,7 +114,7 @@ enum Interpolation {
     None,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct Buffer {
     address: u32,
     length: u32,
@@ -129,7 +131,7 @@ struct Buffer {
 }
 
 /// the first order filter, y = b0 x + a1 y1, with 15 fraction bits.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct SimpleFilter {
     b0: i32,
     a1: i32,
@@ -143,7 +145,7 @@ impl Default for SimpleFilter {
 }
 
 /// the second order filter, with 14 fraction bits and its feedback negated.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct BiquadFilter {
     b: [i32; 3],
     a: [i32; 2],
@@ -157,7 +159,7 @@ impl Default for BiquadFilter {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Filters {
     simple: SimpleFilter,
     biquad: BiquadFilter,
@@ -166,38 +168,51 @@ struct Filters {
 }
 
 impl Filters {
+    /// each filter the title enabled over the frame in turn, its state kept
+    /// in registers: the second only ever takes what the first gave.
     fn process(&mut self, samples: &mut [[i16; 2]]) {
-        if self.enabled & 3 == 0 {
-            return;
+        if self.enabled & 1 != 0 {
+            self.simple.run(samples);
         }
-        for sample in samples {
-            for (channel, out) in sample.iter_mut().enumerate() {
-                let mut value = *out as i32;
-                if self.enabled & 1 != 0 {
-                    let f = &mut self.simple;
-                    value = ((f.b0 * value + f.a1 * f.y1[channel]) >> 15).clamp(-32768, 32767);
-                    f.y1[channel] = value;
-                }
-                if self.enabled & 2 != 0 {
-                    let f = &mut self.biquad;
-                    let x0 = value;
-                    value = ((f.b[0] * x0 + f.b[1] * f.x[0][channel] + f.b[2] * f.x[1][channel]
-                        + f.a[0] * f.y[0][channel]
-                        + f.a[1] * f.y[1][channel])
-                        >> 14)
-                        .clamp(-32768, 32767);
-                    f.x[1][channel] = f.x[0][channel];
-                    f.x[0][channel] = x0;
-                    f.y[1][channel] = f.y[0][channel];
-                    f.y[0][channel] = value;
-                }
-                *out = value as i16;
-            }
+        if self.enabled & 2 != 0 {
+            self.biquad.run(samples);
         }
     }
 }
 
-#[derive(Debug, Clone)]
+impl SimpleFilter {
+    fn run(&mut self, samples: &mut [[i16; 2]]) {
+        let (b0, a1, mut y1) = (self.b0, self.a1, self.y1);
+        for sample in samples {
+            for channel in 0..2 {
+                let value = ((b0 * sample[channel] as i32 + a1 * y1[channel]) >> 15).clamp(-32768, 32767);
+                y1[channel] = value;
+                sample[channel] = value as i16;
+            }
+        }
+        self.y1 = y1;
+    }
+}
+
+impl BiquadFilter {
+    fn run(&mut self, samples: &mut [[i16; 2]]) {
+        let (b, a, mut x, mut y) = (self.b, self.a, self.x, self.y);
+        for sample in samples {
+            for channel in 0..2 {
+                let x0 = sample[channel] as i32;
+                let value = ((b[0] * x0 + b[1] * x[0][channel] + b[2] * x[1][channel] + a[0] * y[0][channel] + a[1] * y[1][channel]) >> 14).clamp(-32768, 32767);
+                x[1][channel] = x[0][channel];
+                x[0][channel] = x0;
+                y[1][channel] = y[0][channel];
+                y[0][channel] = value;
+                sample[channel] = value as i16;
+            }
+        }
+        (self.x, self.y) = (x, y);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Voice {
     enabled: bool,
     sync_count: u16,
@@ -218,6 +233,11 @@ struct Voice {
     playing: Option<Buffer>,
     /// an ADPCM buffer, decoded when it started.
     decoded: Vec<i16>,
+    /// what it was decoded from: address, length, the history and
+    /// coefficients it started with, its bytes, and the history after. a
+    /// looping buffer comes round again the same, half of what Ocarina of
+    /// Time decoded.
+    decoded_from: Option<(u32, u32, [i16; 2], [i16; 16], Box<[u8]>, [i16; 2])>,
     /// samples left in the buffer being played, and how long it is.
     remaining: u32,
     length: u32,
@@ -230,6 +250,7 @@ struct Voice {
     /// where in its buffer the voice was at the start of the frame.
     position: u32,
     /// what the voice played this frame.
+    #[serde(with = "zakuro_common::serial::big")]
     frame: Frame,
     /// the buffer ran out on the frame's last sample, so the next one
     /// waiting follows on from the next frame's first, as on the console,
@@ -254,6 +275,7 @@ impl Default for Voice {
             queue: Vec::new(),
             playing: None,
             decoded: Vec::new(),
+            decoded_from: None,
             remaining: 0,
             length: 0,
             fraction: 0,
@@ -293,12 +315,24 @@ impl Voice {
         if let Some(history) = buffer.adpcm {
             self.history = history;
         }
-        self.decoded.clear();
         if buffer.format == Format::Adpcm {
             let bytes = buffer.length.div_ceil(14) * 8;
-            match memory.physical(buffer.address & !3, bytes) {
-                Some(data) => self.decoded = decode_adpcm(data, buffer.length as usize, &self.coefficients, &mut self.history),
-                None => log::debug!("dsp: an ADPCM buffer at 0x{:08X} is not in memory", buffer.address),
+            let from = (buffer.address, buffer.length, self.history, self.coefficients);
+            match (memory.physical(buffer.address & !3, bytes), &self.decoded_from) {
+                (Some(data), Some((address, length, history, coefficients, raw, after)))
+                    if (*address, *length, *history, *coefficients) == from && **raw == *data =>
+                {
+                    self.history = *after;
+                }
+                (Some(data), _) => {
+                    self.decoded = decode_adpcm(data, buffer.length as usize, &self.coefficients, &mut self.history);
+                    self.decoded_from = Some((from.0, from.1, from.2, from.3, data.into(), self.history));
+                }
+                (None, _) => {
+                    self.decoded.clear();
+                    self.decoded_from = None;
+                    log::debug!("dsp: an ADPCM buffer at 0x{:08X} is not in memory", buffer.address);
+                }
             }
         }
         self.playing = Some(buffer);
@@ -329,28 +363,6 @@ impl Voice {
             },
         };
         [left, right]
-    }
-
-    /// the playing buffer's input sample index from its bytes, read in one
-    /// go, as input reads it.
-    fn input_from(&self, data: &[u8], index: u32) -> [i16; 2] {
-        let Some(buffer) = &self.playing else { return [0; 2] };
-        let index = index.min(buffer.length.saturating_sub(1)) as usize;
-        let channels = if buffer.stereo { 2 } else { 1 };
-        match buffer.format {
-            Format::Adpcm => {
-                let sample = self.decoded.get(index).copied().unwrap_or(0);
-                [sample, sample]
-            }
-            Format::Pcm8 => {
-                let data = &data[index * channels..(index + 1) * channels];
-                [data[0] as i8 as i16 * 256, data[channels - 1] as i8 as i16 * 256]
-            }
-            Format::Pcm16 => {
-                let data = &data[index * channels * 2..(index + 1) * channels * 2];
-                [i16::from_le_bytes([data[0], data[1]]), i16::from_le_bytes([data[channels * 2 - 2], data[channels * 2 - 1]])]
-            }
-        }
     }
 
     /// the bytes of the buffer playing, how many it takes up.
@@ -418,14 +430,7 @@ impl Voice {
                 _ => None,
             };
             match data {
-                Some(data) => loop {
-                    self.frame[output] = self.sample(|index| self.input_from(data, index));
-                    output += 1;
-                    advance(self);
-                    if output == FRAME_SAMPLES || self.remaining == 0 {
-                        break;
-                    }
-                },
+                Some(data) => output += self.render(data, output, step),
                 None => {
                     self.frame[output] = self.sample(|index| self.input(memory, index));
                     output += 1;
@@ -437,13 +442,87 @@ impl Voice {
         self.filters.process(&mut self.frame[..output]);
     }
 
+    /// plays the buffer's bytes into the frame from output on, until the
+    /// frame is full or the buffer done, how the bytes read chosen once for
+    /// the stretch: choosing for every sample took most of the voices' time.
+    /// how many it played.
+    fn render(&mut self, data: &[u8], output: usize, step: u64) -> usize {
+        let Some(buffer) = self.playing else { return 0 };
+        let last = buffer.length.saturating_sub(1) as usize;
+        let interpolate = self.interpolation != Interpolation::None;
+        let mut frame = self.frame;
+        let out = &mut frame[output..];
+        let (fraction, remaining, length) = (&mut self.fraction, &mut self.remaining, self.length);
+        let played = match (buffer.format, buffer.stereo) {
+            (Format::Adpcm, _) => {
+                let decoded = &self.decoded;
+                render(out, fraction, remaining, length, interpolate, step, |index| [decoded.get(index.min(last)).copied().unwrap_or(0)])
+            }
+            (Format::Pcm8, false) => render(out, fraction, remaining, length, interpolate, step, |index| [data[index.min(last)] as i8 as i16 * 256]),
+            (Format::Pcm8, true) => render(out, fraction, remaining, length, interpolate, step, |index| {
+                let at = index.min(last) * 2;
+                [data[at] as i8 as i16 * 256, data[at + 1] as i8 as i16 * 256]
+            }),
+            (Format::Pcm16, false) => render(out, fraction, remaining, length, interpolate, step, |index| {
+                let at = index.min(last) * 2;
+                [i16::from_le_bytes([data[at], data[at + 1]])]
+            }),
+            (Format::Pcm16, true) => render(out, fraction, remaining, length, interpolate, step, |index| {
+                let at = index.min(last) * 4;
+                [i16::from_le_bytes([data[at], data[at + 1]]), i16::from_le_bytes([data[at + 2], data[at + 3]])]
+            }),
+        };
+        self.frame = frame;
+        played
+    }
+
     /// what mixing needs of what the voice played this frame, which takes
     /// its gains' fades.
     fn take_mix(&mut self) -> Option<VoiceMix> {
-        let from = [0, 1, 2].map(|index| self.ramp[index].take());
+        // gains set again unchanged, as OoT does every frame, need no fade
+        let from = [0, 1, 2].map(|index| self.ramp[index].take().filter(|from| *from != self.gain[index]));
         (self.enabled && (from.iter().any(Option::is_some) || self.gain.iter().any(|gains| *gains != [0.0; 4])))
             .then_some(VoiceMix { frame: self.frame, gains: self.gain, from })
     }
+}
+
+/// plays input into out from where the voice is, as sample and play_frame's
+/// advance do, until out is full or nothing remains: how many it played.
+/// input gives one sample per channel, a mono one goes to both sides.
+fn render<const N: usize>(out: &mut [[i16; 2]], fraction: &mut u32, remaining: &mut u32, length: u32, interpolate: bool, step: u64, input: impl Fn(usize) -> [i16; N]) -> usize {
+    // at the DSP's own rate each output sample is the next input one
+    if step == 1 << 32 && *fraction == 0 {
+        let (count, at) = (out.len().min(*remaining as usize), (length - *remaining) as usize);
+        for (index, sample) in out[..count].iter_mut().enumerate() {
+            let x = input(at + index);
+            *sample = [x[0], x[N - 1]];
+        }
+        *remaining -= count as u32;
+        return count;
+    }
+    // each output sample k falls at from + k step, in 2^-32 input samples
+    // past the whole one the voice is at, those short of the end play
+    let (at, from, left) = ((length - *remaining) as usize, *fraction as u64, (*remaining as u64) << 32);
+    let count = if step == 0 { out.len() } else { ((left - from).div_ceil(step) as usize).min(out.len()) };
+    for (k, sample) in out[..count].iter_mut().enumerate() {
+        let position = from + k as u64 * step;
+        let (index, part) = (at + (position >> 32) as usize, position as u32 as i64);
+        let x0 = input(index);
+        let x = if interpolate && part != 0 {
+            let x1 = input(index + 1);
+            std::array::from_fn(|c| (x0[c] as i64 + (((x1[c] as i64 - x0[c] as i64) * part) >> 32)) as i16)
+        } else {
+            x0
+        };
+        *sample = [x[0], x[N - 1]];
+    }
+    let end = from.saturating_add((count as u64).saturating_mul(step));
+    if end >= left {
+        (*fraction, *remaining) = ((end - left).min(u32::MAX as u64) as u32, 0);
+    } else {
+        (*fraction, *remaining) = (end as u32, *remaining - (end >> 32) as u32);
+    }
+    count
 }
 
 /// what one voice adds to the mixes in a frame, all that mixing needs, so
@@ -454,20 +533,25 @@ pub struct VoiceMix {
     from: [Option<[f32; 4]>; 3],
 }
 
-/// the three intermediate mixes of what the voices played.
-pub fn mix(voices: &[VoiceMix]) -> [QuadFrame; 3] {
-    let mut mixes = [[[0; 4]; FRAME_SAMPLES]; 3];
+/// a mix as it adds up, a whole number at the end: rounding every voice
+/// on its way in took a third of Ocarina of Time's game thread.
+type FloatFrame = [[f32; 4]; FRAME_SAMPLES];
+
+/// the intermediate mixes of what the voices played, those of the three
+/// which says.
+pub fn mix(voices: &[VoiceMix], which: [bool; 3]) -> [QuadFrame; 3] {
+    let mut mixes = [[[0.0; 4]; FRAME_SAMPLES]; 3];
     for voice in voices {
-        for (index, mix) in mixes.iter_mut().enumerate() {
+        for (index, mix) in mixes.iter_mut().enumerate().filter(|&(index, _)| which[index]) {
             mix_frame(&voice.frame, voice.gains[index], voice.from[index], mix);
         }
     }
-    mixes
+    mixes.map(|mix| mix.map(|sample| sample.map(|channel| channel as i32)))
 }
 
 /// adds a frame to an intermediate mix at gains, fading to them from
 /// others when they just changed.
-fn mix_frame(frame: &Frame, gains: [f32; 4], from: Option<[f32; 4]>, mix: &mut QuadFrame) {
+fn mix_frame(frame: &Frame, gains: [f32; 4], from: Option<[f32; 4]>, mix: &mut FloatFrame) {
     // most voices reach only the first mix, the rest add nothing
     if from.is_none() && gains == [0.0; 4] {
         return;
@@ -478,7 +562,7 @@ fn mix_frame(frame: &Frame, gains: [f32; 4], from: Option<[f32; 4]>, mix: &mut Q
         for (out, sample) in mix.iter_mut().zip(frame) {
             let sample = quad(sample);
             for c in 0..4 {
-                out[c] += (gains[c] * sample[c]) as i32;
+                out[c] += gains[c] * sample[c];
             }
         }
         return;
@@ -487,7 +571,7 @@ fn mix_frame(frame: &Frame, gains: [f32; 4], from: Option<[f32; 4]>, mix: &mut Q
     for ((out, sample), progress) in mix.iter_mut().zip(frame).zip(RAMP) {
         let sample = quad(sample);
         for c in 0..4 {
-            out[c] += ((from[c] + span[c] * progress) * sample[c]) as i32;
+            out[c] += (from[c] + span[c] * progress) * sample[c];
         }
     }
 }
@@ -521,7 +605,7 @@ fn decode_adpcm(data: &[u8], count: usize, coefficients: &[i16; 16], history: &m
     samples
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Voices {
     voices: Vec<Voice>,
 }
@@ -783,14 +867,14 @@ mod tests {
     #[test]
     fn mixing_matches_the_plain_loop() {
         let reference = |frame: &Frame, from: Option<[f32; 4]>, gains: [f32; 4]| {
-            let mut mix = [[7; 4]; FRAME_SAMPLES];
+            let mut mix = [[7.0; 4]; FRAME_SAMPLES];
             for (i, (out, sample)) in mix.iter_mut().zip(frame).enumerate() {
                 let progress = i as f32 / (FRAME_SAMPLES - 1) as f32;
                 let gain = |c: usize| from.map_or(gains[c], |from| from[c] + (gains[c] - from[c]) * progress);
-                out[0] += (gain(0) * sample[0] as f32) as i32;
-                out[1] += (gain(1) * sample[1] as f32) as i32;
-                out[2] += (gain(2) * sample[0] as f32) as i32;
-                out[3] += (gain(3) * sample[1] as f32) as i32;
+                out[0] += gain(0) * sample[0] as f32;
+                out[1] += gain(1) * sample[1] as f32;
+                out[2] += gain(2) * sample[0] as f32;
+                out[3] += gain(3) * sample[1] as f32;
             }
             mix
         };
@@ -799,7 +883,7 @@ mod tests {
             *sample = [(i as i32 * 977 % 65536 - 32768) as i16, (i as i32 * -613 % 32768) as i16];
         }
         for (from, gains) in [(None, [0.7, 1.3, 0.25, 0.0]), (Some([0.1, 0.9, 1.0, 0.33]), [0.8, 0.05, 0.6, 1.7])] {
-            let mut mix = [[7; 4]; FRAME_SAMPLES];
+            let mut mix = [[7.0; 4]; FRAME_SAMPLES];
             mix_frame(&frame, gains, from, &mut mix);
             assert_eq!(mix, reference(&frame, from, gains));
         }
@@ -885,6 +969,91 @@ mod tests {
         assert!(!voice.enabled, "and still switches off as soon as it runs out");
     }
 
+    /// a buffer's bytes read for the stretch a frame plays give what reading
+    /// them a sample at a time gives, in every format, rate and both
+    /// interpolations, across buffers starting and ending mid-frame.
+    #[test]
+    fn whole_buffers_play_as_sample_by_sample() {
+        struct Sampled(Samples);
+        impl SampleMemory for Sampled {
+            fn physical(&mut self, address: u32, length: u32) -> Option<&[u8]> {
+                (length <= 4).then(|| self.0.physical(address, length)).flatten()
+            }
+        }
+        let bytes: Vec<u8> = (0..0x10000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        for format in [Format::Pcm8, Format::Pcm16] {
+            for stereo in [false, true] {
+                for interpolation in [Interpolation::None, Interpolation::Linear] {
+                    for rate in [0.5, 1.0, 1.37, 2.3] {
+                        let voice = || {
+                            let mut voice = voice_with(&[]);
+                            for (id, length) in [(1, 333), (2, 1000), (3, 97)] {
+                                voice.queue.push(Buffer { format, stereo, ..buffer(id, length) });
+                            }
+                            (voice.rate, voice.interpolation) = (rate, interpolation);
+                            voice
+                        };
+                        let (mut whole, mut sampled) = (voice(), voice());
+                        let (mut memory, mut by_sample) = (Samples(bytes.clone()), Sampled(Samples(bytes.clone())));
+                        for frame in 0..12 {
+                            whole.play_frame(&mut memory);
+                            sampled.play_frame(&mut by_sample);
+                            let what = format!("{format:?} stereo {stereo} {interpolation:?} rate {rate} frame {frame}");
+                            assert!(whole.frame == sampled.frame, "{what}: frames differ");
+                            assert_eq!((whole.remaining, whole.fraction, whole.current_buffer_id), (sampled.remaining, sampled.fraction, sampled.current_buffer_id), "{what}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// the filters run one after the other over a frame give what running
+    /// both on each sample gave, in every combination
+    #[test]
+    fn filters_one_after_the_other_match_sample_by_sample() {
+        fn reference(filters: &mut Filters, samples: &mut [[i16; 2]]) {
+            for sample in samples {
+                for (channel, out) in sample.iter_mut().enumerate() {
+                    let mut value = *out as i32;
+                    if filters.enabled & 1 != 0 {
+                        let f = &mut filters.simple;
+                        value = ((f.b0 * value + f.a1 * f.y1[channel]) >> 15).clamp(-32768, 32767);
+                        f.y1[channel] = value;
+                    }
+                    if filters.enabled & 2 != 0 {
+                        let f = &mut filters.biquad;
+                        let x0 = value;
+                        value = ((f.b[0] * x0 + f.b[1] * f.x[0][channel] + f.b[2] * f.x[1][channel] + f.a[0] * f.y[0][channel] + f.a[1] * f.y[1][channel]) >> 14).clamp(-32768, 32767);
+                        f.x[1][channel] = f.x[0][channel];
+                        f.x[0][channel] = x0;
+                        f.y[1][channel] = f.y[0][channel];
+                        f.y[0][channel] = value;
+                    }
+                    *out = value as i16;
+                }
+            }
+        }
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as i32
+        };
+        for enabled in 0..4 {
+            let mut filters = Filters { enabled, ..Filters::default() };
+            filters.simple = SimpleFilter { b0: next() % 32768, a1: next() % 32768 - 16384, y1: [0; 2] };
+            filters.biquad = BiquadFilter { b: [next() % 16384, next() % 16384 - 8192, next() % 8192], a: [next() % 16384 - 8192, next() % 8192 - 4096], x: [[0; 2]; 2], y: [[0; 2]; 2] };
+            let mut expected_filters = filters.clone();
+            for _ in 0..8 {
+                let frame: Vec<[i16; 2]> = (0..FRAME_SAMPLES).map(|_| [next() as i16, next() as i16]).collect();
+                let (mut got, mut expected) = (frame.clone(), frame);
+                filters.process(&mut got);
+                reference(&mut expected_filters, &mut expected);
+                assert_eq!(got, expected, "filters {enabled}");
+            }
+        }
+    }
+
     #[test]
     fn a_higher_rate_consumes_input_faster() {
         let mut memory = silence();
@@ -917,6 +1086,33 @@ mod tests {
         }
         assert!(voice.enabled);
         assert_eq!(voice.current_buffer_id, 9);
+    }
+
+    /// a looping ADPCM buffer decoded once comes out as decoding it every
+    /// time round would, and is decoded again once its bytes change.
+    #[test]
+    fn a_looping_adpcm_buffer_plays_as_decoded_every_time() {
+        let mut memory = silence();
+        memory.0[..16].copy_from_slice(&[0x10, 0x12, 0x30, 0xF1, 0x07, 0x7F, 0x80, 0x01, 0x21, 0x9A, 0x00, 0x45, 0xE3, 0x10, 0x02, 0x6C]);
+        let mut voice = voice_with(&[]);
+        voice.coefficients[2] = 1 << 11;
+        voice.coefficients[4] = 3 << 10;
+        voice.coefficients[5] = -(1 << 9);
+        // 20 samples, eight times round a frame
+        voice.queue.push(Buffer { format: Format::Adpcm, length: 20, looping: true, adpcm: Some([100, 0]), ..buffer(9, 20) });
+        // the first frame starts it
+        voice.play_frame(&mut memory);
+        for change in [false, true] {
+            if change {
+                memory.0[3] ^= 0x5A;
+            }
+            let lap = decode_adpcm(&memory.0[..16], 20, &voice.coefficients, &mut [100, 0]);
+            for _ in 0..3 {
+                voice.play_frame(&mut memory);
+                let expected: Vec<[i16; 2]> = lap.iter().cycle().take(FRAME_SAMPLES).map(|&sample| [sample, sample]).collect();
+                assert_eq!(voice.frame[..], expected[..]);
+            }
+        }
     }
 
     /// a ramp of PCM16 samples, played at half speed, comes out with the
@@ -1053,10 +1249,10 @@ mod tests {
         voice.frame = [[1000, 1000]; FRAME_SAMPLES];
         voice.ramp[0] = Some([0.0; 4]);
         voice.gain[0] = [1.0; 4];
-        let [mix, ..] = mix(&[voice.take_mix().unwrap()]);
+        let [mix, ..] = mix(&[voice.take_mix().unwrap()], [true; 3]);
         assert_eq!(mix[0], [0; 4]);
         assert_eq!(mix[FRAME_SAMPLES - 1], [1000; 4]);
-        let [again, ..] = super::mix(&[voice.take_mix().unwrap()]);
+        let [again, ..] = super::mix(&[voice.take_mix().unwrap()], [true; 3]);
         assert_eq!(again[0], [1000; 4], "the fade happens once");
     }
 }

@@ -1,5 +1,7 @@
 //! hid:USER, buttons, circle pad, touch screen and motion sensors.
 
+use serde::{Deserialize, Serialize};
+
 
 use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
 use crate::kernel::object::{KObject, SharedMemory};
@@ -60,8 +62,9 @@ bitflags::bitflags! {
 }
 
 /// what the frontend feeds in each frame.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct InputState {
+    #[serde(with = "zakuro_common::serial::flags")]
     pub buttons: PadState,
     /// circle pad, -1.0 to 1.0 on each axis.
     pub circle_x: f32,
@@ -78,16 +81,20 @@ pub struct InputState {
     /// acceleration in g and the rotation in degrees a second, on the
     /// 3DS's axes, x to the right, y out of the screen and z down it.
     pub motion: Option<([f32; 3], [f32; 3])>,
+    /// the player blowing into the microphone.
+    pub blow: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct HidState {
-    pub shared_memory_handle: Option<u32>,
+    /// the block and the events, the service's to keep: each GetIPCHandles
+    /// gets handles of its own, a title closing them and asking again new ones
+    pub shared_memory: Option<crate::kernel::object::ObjectId>,
     pub shared_memory_address: u32,
     /// the physical pages behind the block.
     pub shared_memory_paddr: u32,
-    pub events: Vec<u32>,
     pub event_objects: Vec<crate::kernel::object::ObjectId>,
+    #[serde(with = "zakuro_common::serial::flags")]
     pub previous: PadState,
     pub pad_index: u32,
     pub touch_index: u32,
@@ -111,8 +118,9 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         // GetIPCHandles -> shared memory plus five event handles.
         0x000A => {
             ensure_resources(system);
-            let handle = system.services.hid.shared_memory_handle.unwrap_or(0);
-            let events = system.services.hid.events.clone();
+            let kernel = &mut system.kernel;
+            let handle = system.services.hid.shared_memory.map_or(0, |block| kernel.handles.create(&mut kernel.objects, block, "HID shared memory"));
+            let events: Vec<u32> = system.services.hid.event_objects.iter().map(|&event| kernel.handles.create(&mut kernel.objects, event, "HID event")).collect();
 
             buffer.set(&mut system.memory, 0, Header::new(0x000A, 1, 7).0);
             buffer.set(&mut system.memory, 1, 0);
@@ -158,7 +166,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
 }
 
 fn ensure_resources(system: &mut System) {
-    if system.services.hid.shared_memory_handle.is_some() {
+    if system.services.hid.shared_memory.is_some() {
         return;
     }
 
@@ -177,11 +185,8 @@ fn ensure_resources(system: &mut System) {
             paddr: block.addr,
             mapped_at: None,
         }));
-    let handle = system
-        .kernel
-        .handles
-        .create(&mut system.kernel.objects, object, "HID shared memory");
-    system.services.hid.shared_memory_handle = Some(handle);
+    system.kernel.objects.add_ref(object);
+    system.services.hid.shared_memory = Some(object);
 
     for name in [
         "HID:PadOrTouch1",
@@ -190,11 +195,10 @@ fn ensure_resources(system: &mut System) {
         "HID:Gyroscope",
         "HID:DebugPad",
     ] {
-        let (object, handle) = system.kernel.create_event(ResetType::OneShot, name);
+        let object = system.kernel.objects.insert(KObject::Event(crate::kernel::sync::Event::new(ResetType::OneShot, name)));
         // signalled every frame, so kept whatever the title does with its
         // handle, a closed one can't hand the event's place to the next object
         system.kernel.objects.add_ref(object);
-        system.services.hid.events.push(handle);
         system.services.hid.event_objects.push(object);
     }
 }

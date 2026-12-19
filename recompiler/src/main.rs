@@ -13,35 +13,62 @@ use std::process::exit;
 use recomp3ds::build::{self, Event};
 use recomp3ds::discover::{self, Analysis, Byte, Mode, Program, Source};
 use recomp3ds::rom::Title;
-use recomp3ds::{compile, port};
+use recomp3ds::{compile, decrypt, kit, port};
 #[cfg(feature = "verify")]
 use recomp3ds::{abi, codegen, image, imported, module_files, static_module, verify};
 
 const USAGE: &str = "\
 usage, 3dsrecomp analyze <rom>
-       3dsrecomp build <rom> [<dir>] [--overrides <file or dir>]
+       3dsrecomp build <rom> [<dir>] [--overrides <file or dir>] [--mods <Pocket Native folder>] [--update <decrypted update>]
        3dsrecomp port <rom> <dir> [--overrides <file or dir>] [--name <name>] [--zakuro <checkout>]
        3dsrecomp verify <rom> <library> [count]
        3dsrecomp shaders <rom> [<dir> [precache [<title list> [<other titles' lists>...]]]]
        3dsrecomp learn <rom> <a run's shaders.txt> <title list>
+       3dsrecomp decrypt <.cia or .3ds> <out.3ds> [--keys <aes_keys.txt>]
+       3dsrecomp child <.3ds> <work dir> [--keys <aes_keys.txt>]
+       3dsrecomp kit <rom> <out> [--kit <dir>] [--work <dir>] [--keys <aes_keys.txt>] [--precache] [--game-only] [--extras <file>] [--prepare | --finish]
+       3dsrecomp migrate <out>
+       3dsrecomp extras <rom>...
+       3dsrecomp take <rom> <title id> <out> [--work <dir>] [--keys <aes_keys.txt>] [--extras <file>]
 
 build without a dir works in the cache and installs the library where
-Zakuro finds it on its own. shaders with precache also lists the shaders
+Zakuro finds it on its own, --mods puts the title's code mods and code
+cheats on in a Pocket Native folder, mods/<title id> and cheats/<title id>.txt,
+into its code. shaders with precache also lists the shaders
 the title's models need, those its title list holds and those of other
 titles' lists for shaders it has too, for the engine to build before the
 game starts. learn adds the shaders a run
 used, from its shaders.txt and the vertex programs kept beside it, to a
-title list, which holds no game data.";
+title list, which holds no game data. kit puts Pocket Native together
+for the handhelds in out around the game, as the container's build does,
+from the kit's files in the kit dir, the current one when none is given,
+after migrate, which moves a Pocket Native folder in out from before 0.7.0
+into the folders of now.";
 
 /// what the options on the command line ask for.
 #[derive(Default)]
 struct Options {
     /// C files of functions written by hand, see docs/overrides.md.
     overrides: Option<PathBuf>,
+    /// the Pocket Native folder, whose code mods for the title build takes.
+    mods: Option<PathBuf>,
     /// what port calls the program.
     name: Option<String>,
     /// a Zakuro checkout for port to build against.
     zakuro: Option<PathBuf>,
+    /// the kit's files, and where it works, for kit.
+    kit: Option<PathBuf>,
+    work: Option<PathBuf>,
+    precache: bool,
+    game_only: bool,
+    /// a kit build in two halves for a host that compiles between them:
+    /// "prepare" writes the C and the commands for it, "finish" the rest.
+    step: Option<&'static str>,
+    keys: Option<PathBuf>,
+    /// the updates and mods picked, as the kit's window writes them.
+    extras: Option<PathBuf>,
+    /// the game's update, decrypted, for build to build its code.
+    update: Option<PathBuf>,
 }
 
 fn main() {
@@ -57,8 +84,18 @@ fn main() {
         };
         match arg.as_str() {
             "--overrides" => options.overrides = Some(value().into()),
+            "--mods" => options.mods = Some(value().into()),
             "--name" => options.name = Some(value()),
             "--zakuro" => options.zakuro = Some(value().into()),
+            "--kit" => options.kit = Some(value().into()),
+            "--work" => options.work = Some(value().into()),
+            "--precache" => options.precache = true,
+            "--game-only" => options.game_only = true,
+            "--prepare" => options.step = Some("prepare"),
+            "--finish" => options.step = Some("finish"),
+            "--keys" => options.keys = Some(value().into()),
+            "--extras" => options.extras = Some(value().into()),
+            "--update" => options.update = Some(value().into()),
             other if other.starts_with("--") => {
                 eprintln!("unknown option {other}\n{USAGE}");
                 exit(2);
@@ -75,6 +112,60 @@ fn main() {
         ["shaders", rom, dir] => shaders(rom, Some(Path::new(dir)), None),
         ["shaders", rom, dir, "precache", ref lists @ ..] => shaders(rom, Some(Path::new(dir)), Some(lists.iter().map(Path::new).collect())),
         ["learn", rom, recorded, list] => learn(rom, Path::new(recorded), Path::new(list)),
+        ["decrypt", game, out] => {
+            let keys = options.keys.as_deref().map(decrypt::load_keys).transpose();
+            if let Err(error) = keys.and_then(|keys| decrypt::decrypt(Path::new(game), Path::new(out), keys.as_ref())) {
+                eprintln!("{error}");
+                exit(1);
+            }
+        }
+        ["child", game, work] => {
+            let keys = options.keys.as_deref().map(decrypt::load_keys).transpose();
+            match keys.and_then(|keys| kit::child_of(Path::new(game), Path::new(work), keys.as_ref())) {
+                Ok(Some(child)) => println!("{}", child.display()),
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("{error}");
+                    exit(1);
+                }
+            }
+        }
+        ["migrate", out] => kit::migrate(Path::new(out), &|line| println!("{line}")),
+        ["take", rom, id, out] => {
+            let picked = picked(&options);
+            let work = options.work.clone().unwrap_or_else(|| build::cache_dir(0).with_file_name("kit"));
+            let kit = kit::Kit { rom: Path::new(rom), out: Path::new(out), kit: Path::new("."), work: &work, precache: false, keys: options.keys.as_deref(), game_only: true, fetch: None, extras: picked.as_deref() };
+            match kit::take(&kit, id, &|line| println!("{line}")) {
+                Ok(Some(update)) => println!("update\t{}", update.display()),
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("{error}");
+                    exit(1);
+                }
+            }
+        }
+        ["extras", ref roms @ ..] if !roms.is_empty() => {
+            let games: Vec<(u64, PathBuf)> = roms.iter().filter_map(|rom| Some((zakuro_fs::extras::title_of(Path::new(rom))?.0, PathBuf::from(rom)))).collect();
+            for extra in zakuro_fs::extras::scan(&games) {
+                let picks: Vec<(u64, &zakuro_fs::extras::Extra)> = extra.games.iter().map(|game| (*game, &extra)).collect();
+                print!("{}{}", if extra.ticked() { "[x] " } else { "[ ] " }, zakuro_fs::extras::lines(&picks).replace('\n', if picks.len() > 1 { "\n    " } else { "\n" }));
+            }
+        }
+        ["kit", rom, out] => {
+            let picked = picked(&options);
+            let kit_dir = options.kit.unwrap_or_else(|| PathBuf::from("."));
+            let work = options.work.unwrap_or_else(|| build::cache_dir(0).with_file_name("kit"));
+            let kit = kit::Kit { rom: Path::new(rom), out: Path::new(out), kit: &kit_dir, work: &work, precache: options.precache, keys: options.keys.as_deref(), game_only: options.game_only, fetch: None, extras: picked.as_deref() };
+            let done = match options.step {
+                Some("prepare") => kit::prepare(&kit, &print_event).and_then(|prepared| write_plan(&prepared, &work)),
+                Some(_) => kit::Prepared::load(&work).and_then(|prepared| kit::finish(&kit, &prepared, &print_event)),
+                None => kit::run(&kit, &print_event),
+            };
+            if let Err(error) = done {
+                eprintln!("{error}");
+                exit(1);
+            }
+        }
         #[cfg(feature = "verify")]
         ["verify", rom, library] => check(rom, Path::new(library), 500),
         #[cfg(feature = "verify")]
@@ -106,8 +197,18 @@ fn load(path: &str) -> (Title, Vec<(String, Program)>) {
 
 /// builds the library in dir, or when there is none in the cache, and then
 /// installs it where hosts look for it.
+/// the updates and mods --extras picked.
+fn picked(options: &Options) -> Option<Vec<zakuro_fs::extras::Extra>> {
+    let path = options.extras.as_ref()?;
+    Some(std::fs::read_to_string(path).map(|text| zakuro_fs::extras::from_lines(&text)).unwrap_or_else(|error| {
+        eprintln!("{}, {error}", path.display());
+        exit(1);
+    }))
+}
+
 fn build(path: &str, given: Option<&Path>, options: &Options) {
-    let build_options = build::Options { dir: given, overrides: options.overrides.as_deref(), cancel: None };
+    let folders = options.mods.clone().map(recomp3ds::abi::folders::Folders::new);
+    let build_options = build::Options { dir: given, overrides: options.overrides.as_deref(), mods: folders.as_ref(), cancel: None, update: options.update.as_deref() };
     if let Err(error) = build::build(Path::new(path), &build_options, &print_event) {
         eprintln!("{error}");
         exit(1);
@@ -132,9 +233,39 @@ fn print_event(event: Event) {
     }
 }
 
+/// the commands that compile the prepared C and link it, as plan.json in
+/// work: {"compile": [[[program, arguments...], a step after...], ...],
+/// "link": [program, ...]}, each file's steps in turn
+fn write_plan(prepared: &kit::Prepared, work: &Path) -> Result<(), String> {
+    let quoted = |text: &std::ffi::OsStr| {
+        let text = text.to_string_lossy();
+        let mut out = String::from("\"");
+        for c in text.chars() {
+            match c {
+                '"' => out += "\\\"",
+                '\\' => out += "\\\\",
+                c if (c as u32) < 0x20 => out += &format!("\\u{:04x}", c as u32),
+                c => out.push(c),
+            }
+        }
+        out + "\""
+    };
+    let command = |command: &std::process::Command| {
+        let words: Vec<String> = std::iter::once(command.get_program()).chain(command.get_args()).map(quoted).collect();
+        format!("[{}]", words.join(", "))
+    };
+    let (compiles, link) = recomp3ds::compile::plan(&prepared.dir, &prepared.sources, &prepared.library);
+    let link = command(&link);
+    let compiles: Vec<String> = compiles.iter().map(|steps| format!("[{}]", steps.iter().map(command).collect::<Vec<_>>().join(", "))).collect();
+    let path = work.join("plan.json");
+    std::fs::write(&path, format!("{{\"compile\": [\n{}\n], \"link\": {link}}}\n", compiles.join(",\n"))).map_err(|e| format!("{}, {e}", path.display()))?;
+    println!("the commands to compile it are in {}", path.display());
+    Ok(())
+}
+
 /// a Cargo project at dir that builds the title into a program of its own.
 fn port(path: &str, dir: &Path, options: &Options) {
-    let generated = build::generate(Path::new(path), |_| dir.join("code"), options.overrides.as_deref(), &print_event)
+    let generated = build::generate(Path::new(path), |_| dir.join("code"), options.overrides.as_deref(), None, None, &print_event)
         .unwrap_or_else(|error| {
             eprintln!("{error}");
             exit(1);
@@ -145,7 +276,7 @@ fn port(path: &str, dir: &Path, options: &Options) {
         print_event(Event::Compiled { done, total });
         true
     };
-    let archived = compile::objects(code, &generated.sources, &progress)
+    let archived = compile::objects(code, &generated.sources, &progress, &|text| print_event(Event::Note(text)))
         .and_then(|objects| compile::archive(&objects, &code.join("librecomp.a")));
     if let Err(error) = archived {
         eprintln!("{error}");
@@ -168,7 +299,7 @@ fn port(path: &str, dir: &Path, options: &Options) {
 #[cfg(feature = "verify")]
 fn check(path: &str, library: &Path, count: usize) {
     let (title, programs) = load(path);
-    let mut library = abi::Library::open(library).unwrap_or_else(|error| {
+    let library = abi::Library::open(library).unwrap_or_else(|error| {
         eprintln!("could not open {}, {error}", library.display());
         exit(1);
     });
@@ -254,7 +385,7 @@ fn analyze(path: &str) {
     let start = std::time::Instant::now();
     let mut analyses: Vec<Analysis> = programs.iter().map(|(_, program)| discover::analyze(program)).collect();
     let missed = sort_hints(&build::hints(title.program_id()), &programs[0].1, &analyses[0]);
-    let (labels, functions) = build::apply_hints(&title, &mut programs, &mut analyses);
+    let (labels, functions) = build::apply_hints(&build::hints(title.program_id()), &mut programs, &mut analyses);
     let elapsed = start.elapsed();
 
     println!("title       {}, {} modules", title.exheader.title, module_count);
@@ -474,67 +605,25 @@ impl Totals {
     }
 }
 
+/// a run's shaders as a title list, added to what the list had.
+fn learn(rom: &str, recorded: &Path, list: &Path) {
+    match recomp3ds::precache::learn_into(Path::new(rom), recorded, list) {
+        Ok(summary) => println!("{summary}"),
+        Err(error) => {
+            eprintln!("{error}");
+            exit(1);
+        }
+    }
+}
+
 /// the title's shader binaries, and with a folder each one's words written
 /// there with an index, for what a run's shader list holds to be checked
 /// against.
-/// a run's shaders as a title list, added to what the list had.
-fn learn(rom: &str, recorded: &Path, list: &Path) {
-    let title = Title::load(rom).unwrap_or_else(|e| {
-        eprintln!("{rom}: {e}");
-        exit(1);
-    });
-    let found = recomp3ds::shaders::find(&title);
-    let (mut lines, unknown) = recomp3ds::precache::learn(&|file| recomp3ds::shaders::files(&title, file), &found, recorded).unwrap_or_else(|e| {
-        eprintln!("{}: {e}", recorded.display());
-        exit(1);
-    });
-    let learned = lines.len();
-    let before = std::fs::read_to_string(list).unwrap_or_default();
-    if before.lines().next() == Some(recomp3ds::precache::TITLE_HEADER) {
-        lines.extend(before.lines().skip(1).map(str::to_owned));
-    }
-    let added = lines.len() - before.lines().count().saturating_sub(1);
-    let text = std::iter::once(recomp3ds::precache::TITLE_HEADER.to_owned()).chain(lines).collect::<Vec<_>>().join("\n") + "\n";
-    if let Err(e) = list.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(list, text)) {
-        eprintln!("{}: {e}", list.display());
-        exit(1);
-    }
-    println!("{learned} shaders from the run, {added} new to {}{}", list.display(), if unknown > 0 { format!(", {unknown} with a vertex program the game's files have not") } else { String::new() });
-}
-
 fn shaders(rom: &str, dir: Option<&Path>, precache: Option<Vec<&Path>>) {
-    let title = Title::load(rom).unwrap_or_else(|e| {
-        eprintln!("{rom}: {e}");
+    if let Err(error) = recomp3ds::shaders::extract(Path::new(rom), dir, precache.as_deref(), &|line| println!("{line}")) {
+        eprintln!("{error}");
         exit(1);
-    });
-    let found = recomp3ds::shaders::find(&title);
-    let mut index = String::new();
-    for (n, shbin) in found.iter().enumerate() {
-        let entries: Vec<String> = shbin.entries.iter().map(|e| format!("{}{:x}-{:x}", if e.geometry { "g" } else { "v" }, e.main, e.end)).collect();
-        println!("{n:4} {:5} words {:3} descriptors {} {}", shbin.code.len(), shbin.descriptors.len(), entries.join(","), shbin.source);
-        index += &format!("{n}\t{}\t{}\t{}\n", shbin.code.len(), entries.join(","), shbin.source);
-        if let Some(dir) = dir {
-            let words: Vec<u8> = shbin.code.iter().chain(&shbin.descriptors).flat_map(|w| w.to_le_bytes()).collect();
-            let _ = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join(format!("{n}.bin")), words));
-        }
     }
-    if let Some(dir) = dir {
-        let _ = std::fs::write(dir.join("index.tsv"), index);
-        match recomp3ds::shaders::write_vertex_list(&found, dir) {
-            Ok(0) => println!("no vertex shaders to list"),
-            Ok(count) => println!("{count} vertex shaders listed in {}", dir.join("vertex.txt").display()),
-            Err(error) => eprintln!("could not write the vertex list: {error}"),
-        }
-        if let Some(lists) = precache {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recomp3ds::precache::write(&title, &found, dir, &lists))) {
-                Ok(Ok(0)) => println!("no shaders to precache, they get built as the game needs them"),
-                Ok(Ok(count)) => println!("{count} shaders to precache listed in {}", dir.join("precache.txt").display()),
-                Ok(Err(error)) => eprintln!("could not write the precache list, the shaders get built as the game needs them: {error}"),
-                Err(_) => eprintln!("could not work out the shaders to precache, they get built as the game needs them"),
-            }
-        }
-    }
-    println!("{} shader binaries, {} shaders", found.len(), found.iter().map(|s| s.entries.len()).sum::<usize>());
 }
 
 fn executable_instructions(analysis: &Analysis) -> usize {

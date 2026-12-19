@@ -123,6 +123,58 @@ void main() {
 }
 "#;
 
+/// the transfer of one pixel to one without the loop, which Mali-G52 runs
+/// in well under half the time.
+pub(super) const TRANSFER_ONE_SOURCE: &str = r#"#version 310 es
+precision highp float;
+precision highp int;
+precision highp image2D;
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba8) uniform readonly image2D source;
+layout(binding = 1, rgba8) uniform writeonly image2D target;
+uniform ivec2 size;
+uniform int input_height;
+uniform int output_height;
+uniform ivec2 scale;
+uniform int flip;
+uniform int input_format;
+uniform int output_format;
+uniform int source_row;
+uniform int source_column;
+uniform int target_row;
+uniform int source_height;
+
+uint expand(uint value, uint bits) {
+    return (value << (8u - bits)) | (value >> (2u * bits - 8u));
+}
+
+uvec4 quantize(uvec4 c, int format) {
+    switch (format) {
+    case 0:
+        return c;
+    case 1:
+        return uvec4(c.rgb, 255u);
+    case 2:
+        return uvec4(expand(c.r >> 3, 5u), expand(c.g >> 2, 6u), expand(c.b >> 3, 5u), 255u);
+    case 3:
+        return uvec4(expand(c.r >> 3, 5u), expand(c.g >> 3, 5u), expand(c.b >> 3, 5u), c.a >= 128u ? 255u : 0u);
+    default:
+        return (c >> 4) * 17u;
+    }
+}
+
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (at.x >= size.x || at.y >= size.y) {
+        return;
+    }
+    int y = flip != 0 ? input_height - 1 - at.y : at.y;
+    vec4 texel = imageLoad(source, ivec2(source_column + at.x, source_height - 1 - (source_row + y)));
+    uvec4 pixel = quantize(quantize(uvec4(round(texel * 255.0)), input_format), output_format);
+    imageStore(target, ivec2(at.x, output_height - 1 - (target_row + at.y)), vec4(pixel) / 255.0);
+}
+"#;
+
 /// a surface's pixels from another's drawn over the same memory in another
 /// format or layout, through the bytes memory would hold, as a write back
 /// and an upload would make them.
@@ -395,8 +447,12 @@ pub(super) fn fragment_constants(r: &[u32], enabled: u32, split: u32, sources: [
     }
     // unit 0 projected, which divides its coordinates by set 0's w
     constants[25] |= (enabled & 1 != 0 && r[TEXTURE_UNIT_BASES[0] + 2] >> 28 & 7 == 3) as u32 * PROJECTED;
+    // or a cube map, its faces picked by set 0's s, t and w
+    constants[25] |= (enabled & 1 != 0 && r[TEXTURE_UNIT_BASES[0] + 2] >> 28 & 7 == 1) as u32 * CUBE;
+    // or a shadow map
+    constants[25] |= (enabled & 1 != 0 && r[TEXTURE_UNIT_BASES[0] + 2] >> 28 & 7 == 2) as u32 * SHADOW;
     constants[26] = lighting.is_some() as u32;
-    constants[27] = r[REG_ALPHA_TEST] & 0x71 | unused_outputs(r);
+    constants[27] = r[REG_ALPHA_TEST] & 0x71 | unused_outputs(r) | (r[REG_COLOR_OPERATION] & 3 == 3) as u32 * SHADOW_WRITE;
     constants[28] = depth_flags | if writes_depth { WRITES_DEPTH } else { 0 };
     (constants, lighting.map_or_else(Vec::new, lighting_shape))
 }
@@ -658,9 +714,35 @@ pub(super) fn combiner_source(constants: &[u32; FRAGMENT_CONSTANTS]) -> String {
 }
 
 pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_depth: bool, lighting: &[u32]) -> String {
-    let mut out = String::from("#version 310 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n");
+    let (dynamic, config) = (constants[29] != 0, constants[25]);
+    let shadow_write = !dynamic && constants[27] & SHADOW_WRITE != 0;
+    let mut out = String::from("#version 310 es\n");
+    if shadow_write {
+        out.push_str("#extension GL_OES_shader_image_atomic : require\nprecision highp uimage2D;\n");
+    }
+    out.push_str("precision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision mediump samplerCube;\n");
     if writes_depth {
         out.push_str("#define WRITES_DEPTH\n");
+    }
+    // what the program can't reach, left out before the driver reads it:
+    // folding a constant away still costs the driver as much as the code
+    let unit = |n: u32| dynamic || config & 1 << n != 0;
+    for (name, on) in [
+        ("DYNAMIC", dynamic),
+        ("LIGHTING", constants[26] != 0),
+        ("PROCTEX", config & 0x400 != 0),
+        ("UNIT0", unit(0)),
+        ("UNIT1", unit(1)),
+        ("UNIT2", unit(2)),
+        ("BORDER", dynamic || (0..3).any(|n| config & 1 << n != 0 && config & 0x10_0000 << n == 0)),
+        ("APART", dynamic || config & 0x700_0000 != 0),
+        ("FOG", dynamic || constants[24] & 7 == 5),
+        ("ALPHA_TEST", dynamic || constants[27] & 1 != 0),
+        ("CUBE", !dynamic && config & CUBE != 0),
+        ("SHADOW", !dynamic && config & SHADOW != 0),
+        ("SHADOW_WRITE", shadow_write),
+    ] {
+        out += &format!("#define WITH_{name} {}\n", on as u32);
     }
     let mut skipping = false;
     for line in FRAGMENT_SOURCE.lines().skip(1) {
@@ -670,7 +752,7 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
             continue;
         }
         if skipping {
-            if line.starts_with("precise vec3 color_operand") {
+            if line.starts_with("#endif") {
                 skipping = false;
             } else {
                 continue;
@@ -810,7 +892,95 @@ void main() {
         color = vec4(0.0, 0.0, 0.0, 1.0);
         return;
     }
-    vec2 uv = turn == 0 ? vec2(1.0 - p.y, p.x) : vec2(p.y, 1.0 - p.x);
+    vec2 uv = turn == 2 ? 1.0 - p : turn == 0 ? vec2(1.0 - p.y, p.x) : vec2(p.y, 1.0 - p.x);
     color = vec4(texture(canvas, uv).rgb, 1.0);
 }
 "#;
+
+#[cfg(feature = "vulkan")]
+use super::super::vulkan;
+
+#[cfg(feature = "vulkan")]
+/// bytes and shorts, read as parts of one, whole again: the kind is the
+/// type and how many, as the pipeline's key has them
+const WHOLE: &str = "vec4 whole(vec4 raw, uint kind) {
+    if (kind >= 48u) {
+        return raw;
+    }
+    float range = kind < 32u ? 256.0 : 65536.0;
+    vec4 value = roundEven(raw * (range - 1.0));
+    if (kind >> 4u != 1u) {
+        value -= step(vec4(range * 0.5), value) * range;
+    }
+    return vec4(value.xyz, (kind & 15u) < 4u ? 1.0 : value.w);
+}
+";
+
+#[cfg(feature = "vulkan")]
+pub(super) fn vulkan_glsl(gl: &str) -> String {
+    let pushes = vulkan::PUSHES.load(std::sync::atomic::Ordering::Relaxed);
+    let mut out = String::with_capacity(gl.len() + 1024);
+    out += "#version 450\n";
+    // lit ones stay at full: on Mali what they convert between the two costs
+    // them a sixth more than full
+    if gl.contains("precision mediump float;") && gl.contains("const uint LIGHTING = 0u;") && gl.contains("const uint DYNAMIC = 0u;") {
+        let full = |line: &str| line.split_once("layout(location = ")?.1.split_once(") in highp ").map(|(location, _)| location.to_owned());
+        out += &format!("// half but for {}\n", gl.lines().filter_map(full).collect::<Vec<_>>().join(" "));
+    }
+    // naga drops calls after a return in the same block and then fails them
+    let gl = gl.replace("shadow_write(uint(color.g));\n    return;", "shadow_write(uint(color.g));\n    if (gl_FragCoord.x >= 0.0) {\n        return;\n    }");
+    let gl = if vulkan::GL_DEPTH.load(std::sync::atomic::Ordering::Relaxed) { gl } else { gl.replace("-2.0 * position.z - position.w, position.w)", "-position.z, position.w)").replace("(depth * 2.0 - 1.0) * position.w, position.w)", "depth * position.w, position.w)") };
+    let raw = !vulkan::SCALED.load(std::sync::atomic::Ordering::Relaxed);
+    let mut inputs = Vec::new();
+    for line in gl.lines().skip(1) {
+        if let Some((slot, _)) = line.strip_prefix("layout(location = ").filter(|_| raw).and_then(|rest| rest.split_once(") in vec4 in_")).filter(|(slot, name)| name.strip_suffix(';') == Some(slot)) {
+            if inputs.is_empty() {
+                out += WHOLE;
+            }
+            out += &format!("layout(location = {slot}) in vec4 raw_{slot};\nvec4 in_{slot};\n");
+            inputs.extend(slot.parse::<u32>());
+            continue;
+        }
+        if line == "void main() {" {
+            out += "void main() {\n";
+            inputs.iter().for_each(|slot| out += &format!("    in_{slot} = whole(raw_{slot}, {}u);\n", vulkan::KIND | slot));
+            continue;
+        }
+        if line.starts_with("precision ") || line.starts_with("#extension") {
+            continue;
+        }
+        if !line.contains("layout(") {
+            // most lines: only the precisions and the shadow swap to change
+            if line.contains("p ") || line.contains("imageAtomicCompSwap(") {
+                out += &line.replace("imageAtomicCompSwap(shadow_map, ", "shadow_swap(").replace("highp ", "").replace("mediump ", "").replace("lowp ", "");
+            } else {
+                out += line;
+            }
+            out.push('\n');
+            continue;
+        }
+        let mut line = line.to_owned();
+        for (n, name) in ["texture0", "texture1", "texture2", "alpha0", "alpha1", "alpha2"].iter().enumerate() {
+            if line == format!("layout(binding = {n}) uniform sampler2D {name};") {
+                line = format!("layout(set = 0, binding = {n}) uniform texture2D {name}_t;\nlayout(set = 0, binding = {}) uniform sampler {name}_s;\n#define {name} sampler2D({name}_t, {name}_s)", n + 16);
+            }
+        }
+        if line == "layout(binding = 6) uniform samplerCube cube0;" {
+            line = "layout(set = 0, binding = 6) uniform textureCube cube0_t;\nlayout(set = 0, binding = 22) uniform sampler cube0_s;\n#define cube0 samplerCube(cube0_t, cube0_s)".into();
+        }
+        if pushes {
+            line = line
+                .replace("layout(std140, binding = 3) uniform Draw {", &format!("layout(push_constant) uniform Draw {{\n    uvec4 vertex_program[{}];", vulkan::DRAW_AT / 16))
+                .replace("layout(std140, binding = 6) uniform Shading {", "layout(push_constant) uniform Shading {");
+        }
+        line = line
+            .replace("layout(std140, binding = 3) uniform Draw", "layout(std140, set = 0, binding = 8) uniform Draw")
+            .replace("layout(std430, binding = 4) readonly buffer Tables", "layout(std430, set = 0, binding = 9) readonly buffer Tables")
+            .replace("layout(std140, binding = 6) uniform Shading", "layout(std140, set = 0, binding = 10) uniform Shading")
+            .replace("layout(binding = 0, r32ui) uniform uimage2D shadow_map;", vulkan::SHADOW_MAP)
+            .replace("imageAtomicCompSwap(shadow_map, ", "shadow_swap(");
+        out += &line.replace("highp ", "").replace("mediump ", "").replace("lowp ", "");
+        out.push('\n');
+    }
+    out
+}

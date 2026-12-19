@@ -1,7 +1,7 @@
 //! the kit's scripts run from the window: a build, a rebuild of every game,
 //! an update, their lines read as they come for the progress they tell.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
@@ -39,6 +39,9 @@ pub struct Job {
     places: (PathBuf, PathBuf),
     lines: Receiver<String>,
     pub log: Vec<String>,
+    /// the log as it comes, in the build folder, which a crash of the PC
+    /// leaves what was said up to it in.
+    file: Option<std::fs::File>,
     pub games: Vec<GameProgress>,
     /// how many games the job was given, when it knows.
     pub expected: usize,
@@ -62,7 +65,7 @@ pub fn kit_root() -> Result<PathBuf, String> {
     }
 }
 
-/// the kit packed into the program by kit/build-release.sh: each file's
+/// the kit packed into the program by kit/build-release.sh, deflated: each file's
 /// path length, path, mode and size, then its bytes.
 static PACK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kit.pack"));
 
@@ -82,7 +85,8 @@ fn unpack() -> std::io::Result<PathBuf> {
     if std::fs::read_to_string(kit.join(".pack")).is_ok_and(|had| had == stamp) {
         return Ok(kit);
     }
-    unpack_into(PACK, &kit)?;
+    let pack = miniz_oxide::inflate::decompress_to_vec_zlib(PACK).map_err(|_| std::io::Error::other("the pack doesn't inflate"))?;
+    unpack_into(&pack, &kit)?;
     if !kit.join("kit.txt").exists() {
         std::fs::write(kit.join("kit.txt"), format!("out={}\n", home.join("Pocket Native").display()))?;
     }
@@ -113,7 +117,7 @@ fn unpack_into(mut pack: &[u8], kit: &Path) -> std::io::Result<()> {
 }
 
 /// the script for a job on this system, and its arguments.
-fn command(kit: &Path, kind: Kind, out: &Path, keys: Option<&Path>, precache: bool, roms: &[PathBuf]) -> Command {
+fn command(kit: &Path, kind: Kind, out: &Path, keys: Option<&Path>, precache: bool, game_only: bool, roms: &[PathBuf]) -> Command {
     let script = match kind {
         Kind::Build => "build",
         Kind::Rebuild => "batch-rebuild",
@@ -149,18 +153,25 @@ fn command(kit: &Path, kind: Kind, out: &Path, keys: Option<&Path>, precache: bo
     if kind == Kind::Build {
         command.args(roms);
     }
-    if precache {
-        command.env("PN_PRECACHE", "1");
-    } else {
-        command.env_remove("PN_PRECACHE");
+    for (variable, on) in [("PN_PRECACHE", precache), ("PN_GAME_ONLY", game_only)] {
+        if on {
+            command.env(variable, "1");
+        } else {
+            command.env_remove(variable);
+        }
     }
     command.current_dir(kit).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     command
 }
 
 impl Job {
-    pub fn start(kit: &Path, kind: Kind, out: &Path, keys: Option<&Path>, precache: bool, roms: &[PathBuf]) -> std::io::Result<Job> {
-        let mut child = command(kit, kind, out, keys, precache, roms).spawn()?;
+    pub fn start(kit: &Path, kind: Kind, out: &Path, keys: Option<&Path>, precache: bool, game_only: bool, roms: &[PathBuf], extras: Option<&Path>) -> std::io::Result<Job> {
+        let mut command = command(kit, kind, out, keys, precache, game_only, roms);
+        match extras.filter(|_| kind == Kind::Build) {
+            Some(file) => command.env("PN_EXTRAS", file),
+            None => command.env_remove("PN_EXTRAS"),
+        };
+        let mut child = command.spawn()?;
         let (send, lines) = channel();
         for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>)].into_iter().flatten() {
             let send = send.clone();
@@ -187,6 +198,7 @@ impl Job {
             places: (kit.to_path_buf(), out.to_path_buf()),
             lines,
             log: Vec::new(),
+            file: std::fs::File::create(out.join("pocket-native-kit-log.txt")).ok(),
             games: Vec::new(),
             expected: if kind == Kind::Build { roms.len() } else { 0 },
             finished: None,
@@ -198,6 +210,9 @@ impl Job {
         let mut changed = false;
         while let Ok(line) = self.lines.try_recv() {
             self.read(&line);
+            if let Some(file) = &mut self.file {
+                let _ = writeln!(file, "{line}");
+            }
             self.log.push(line);
             changed = true;
         }
@@ -280,24 +295,42 @@ impl Job {
     }
 }
 
-/// what batch-rebuild's Restore does: each game moved to the kit's
-/// .update\games goes back to its folder, or goes where one as big is back.
+/// what batch-rebuild does first: each game a rebuild from before 0.7.0
+/// moved to the kit's .update\games goes to roms, or goes where the same
+/// one is there.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn restore(kit: &Path, out: &Path) {
-    let games = out.join("Pocket Native").join("pocket-native").join("games");
+    let roms = out.join("Pocket Native").join("roms");
     let staging = kit.join(".update").join("games");
     let Ok(copies) = std::fs::read_dir(&staging) else { return };
     for copy in copies.flatten().map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|extension| extension == "3ds")) {
-        let Some(id) = copy.file_stem() else { continue };
-        let game = games.join(id).join("game.3ds");
-        let size = |path: &Path| std::fs::metadata(path).map(|meta| meta.len()).ok();
-        if size(&game).is_some() && size(&game) == size(&copy) {
+        let Some(name) = copy.file_name() else { continue };
+        let rom = roms.join(name);
+        if !rom.exists() {
+            let _ = std::fs::create_dir_all(&roms).and_then(|()| std::fs::rename(&copy, &rom));
+        } else if same(&rom, &copy) {
             let _ = std::fs::remove_file(&copy);
-        } else if std::fs::create_dir_all(games.join(id)).is_ok() {
-            let _ = std::fs::rename(&copy, &game);
         }
     }
     let _ = std::fs::remove_dir(&staging).and_then(|()| std::fs::remove_dir(kit.join(".update")));
+}
+
+/// whether two files hold the same bytes.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn same(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let size = |path: &Path| std::fs::metadata(path).map(|meta| meta.len()).ok();
+    let (Ok(mut a), Ok(mut b), true) = (std::fs::File::open(a), std::fs::File::open(b), size(a).is_some() && size(a) == size(b)) else { return false };
+    let (mut one, mut two) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        let read = a.read(&mut one).unwrap_or(0);
+        if read == 0 {
+            return true;
+        }
+        if b.read_exact(&mut two[..read]).is_err() || one[..read] != two[..read] {
+            return false;
+        }
+    }
 }
 
 /// how far a game is through its build: the recompiling most of it.
@@ -343,9 +376,16 @@ pub enum Engine {
     Missing,
     Stopped(&'static str),
     Running(&'static str),
+    /// the kit carries its programs and builds on this PC, the compiler
+    /// downloaded on the first build.
+    Native,
 }
 
-pub fn engine() -> Engine {
+pub fn engine(kit: &Path) -> Engine {
+    let recomp = kit.join("bin").join(if cfg!(windows) { "3dsrecomp.exe" } else { "3dsrecomp" });
+    if recomp.is_file() && kit.join("bin").join("aarch64").join("pocket-native").is_file() {
+        return Engine::Native;
+    }
     let order = if cfg!(windows) { ["docker", "podman"] } else { ["podman", "docker"] };
     let Some(name) = order.into_iter().find(|name| quiet(name).arg("--version").status().is_ok_and(|s| s.success())) else { return Engine::Missing };
     if quiet(name).arg("info").status().is_ok_and(|s| s.success()) {
@@ -389,24 +429,29 @@ mod tests {
         let root = std::env::temp_dir().join(format!("pn-kit-restore-{}", std::process::id()));
         let (kit, out) = (root.join("kit"), root.join("out"));
         let staging = kit.join(".update").join("games");
-        let games = out.join("Pocket Native").join("pocket-native").join("games");
+        let roms = out.join("Pocket Native").join("roms");
         std::fs::create_dir_all(&staging).unwrap();
-        std::fs::create_dir_all(games.join("A")).unwrap();
-        // A's build had copied it back already, B's had not started
-        std::fs::write(games.join("A").join("game.3ds"), b"aaaa").unwrap();
+        std::fs::create_dir_all(&roms).unwrap();
+        // A's build had copied it back already, B's had not started, C's
+        // differs from the one there, which stays
+        std::fs::write(roms.join("A.3ds"), b"aaaa").unwrap();
         std::fs::write(staging.join("A.3ds"), b"aaaa").unwrap();
         std::fs::write(staging.join("B.3ds"), b"bbbb").unwrap();
+        std::fs::write(roms.join("C.3ds"), b"cccc").unwrap();
+        std::fs::write(staging.join("C.3ds"), b"older").unwrap();
         restore(&kit, &out);
-        assert_eq!(std::fs::read(games.join("A").join("game.3ds")).unwrap(), b"aaaa");
-        assert_eq!(std::fs::read(games.join("B").join("game.3ds")).unwrap(), b"bbbb");
-        assert!(!kit.join(".update").exists(), "nothing left for the next rebuild to bring back");
+        assert_eq!(std::fs::read(roms.join("A.3ds")).unwrap(), b"aaaa");
+        assert_eq!(std::fs::read(roms.join("B.3ds")).unwrap(), b"bbbb");
+        assert_eq!(std::fs::read(roms.join("C.3ds")).unwrap(), b"cccc");
+        assert_eq!(std::fs::read(staging.join("C.3ds")).unwrap(), b"older");
+        assert!(!staging.join("A.3ds").exists() && !staging.join("B.3ds").exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
     fn job_reading(lines: &[&str]) -> Job {
         let child = Command::new("true").spawn().expect("true runs");
         let (_send, receiver) = channel();
-        let mut job = Job { kind: Kind::Build, child, lines: receiver, log: Vec::new(), games: Vec::new(), expected: 2, finished: None };
+        let mut job = Job { kind: Kind::Build, child, lines: receiver, log: Vec::new(), games: Vec::new(), expected: 2, finished: None, file: None };
         for line in lines {
             job.read(line);
         }

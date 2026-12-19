@@ -66,8 +66,8 @@ def main():
         sections.append(f"{heading}\n{source}\n\n{texts or 'No license file in the package, its license is ' + str(package.get('license'))}\n")
 
     out.write_text(
-        "Pocket Native is under the MIT license (LICENSE beside this file).\n"
-        "These are the licenses of what it is built from.\n\n" + FONTS + "\n" + "\n".join(sections), encoding="utf-8")
+        "Pocket Native is under the MIT license, its multiplayer code under the GPL 3.0 or later (LICENSE beside this file).\n"
+        "These are the licenses of what it is built from.\n\n" + (FONTS + "\n" if name != "recomp3ds" else "") + "\n".join(sections), encoding="utf-8")
     print(f"{len(sections)} crates")
 
 

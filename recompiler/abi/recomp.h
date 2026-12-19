@@ -3,11 +3,9 @@
 #ifndef RECOMP_H
 #define RECOMP_H
 
-#include <math.h>
 #include <stdint.h>
-#include <string.h>
 
-#define RECOMP_ABI 7
+#define RECOMP_ABI 8
 
 typedef struct Context Context;
 typedef void (*Code)(Context *);
@@ -68,6 +66,8 @@ struct Context {
        or null when the host has no such view. code built with
        RECOMP_FASTMEM reads and writes through it. */
     uint8_t *fastmem;
+    /* what the last ldrex read, which its strex stores over. */
+    uint64_t exclusive_value;
 };
 
 typedef struct Entry {
@@ -86,10 +86,26 @@ typedef struct Module {
     const Entry *entries;
 } Module;
 
+/* a function written by hand, the one whose code it has the place of, and
+   what that became. */
+typedef struct Replaced {
+    uint32_t address;
+    uint32_t home;
+    Code original;
+} Replaced;
+
 #ifdef _WIN32
 #define RECOMP_EXPORT __declspec(dllexport)
 #else
 #define RECOMP_EXPORT __attribute__((visibility("default")))
+#endif
+/* a function the host can put its own in front of while it runs, when a
+   cheat or a mod changes the guest code it came from: never part of
+   another, and nothing assumed of it where it is called. */
+#ifdef __ELF__
+#define RECOMP_APART __attribute__((weak))
+#else
+#define RECOMP_APART
 #endif
 #define LIKELY(x) __builtin_expect(!!(x), 1)
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)
@@ -224,6 +240,57 @@ static inline void (mem_write32)(Context *ctx, uint32_t address, uint32_t value)
 #define mem_write32(ctx, address, value) do { uint32_t __v = (value); __builtin_memcpy(RECOMP_VIEW(ctx) + (uint32_t)(address), &__v, 4); } while (0)
 #endif
 
+/* swp, and a strex's store, which goes through only while memory still holds
+   what its ldrex read, saying whether it did. through the host's view of all
+   memory they are atomic, for a second core running at the same time;
+   without one nothing else runs meanwhile. */
+#ifdef RECOMP_FASTMEM
+/* whether another core's code may run beside this one, which the host
+   clears when none can, a plain read and store doing then */
+RECOMP_EXPORT extern uint8_t recomp_shared;
+/* an address the console would fault on, not aligned, goes as it did
+   before, as the host's atomics fault there too */
+#define RECOMP_ATOMIC(type, ctx, address) ((type *)(RECOMP_VIEW(ctx) + (uint32_t)(address)))
+static inline uint32_t swap32(Context *ctx, uint32_t address, uint32_t value) {
+    if ((address & 3) || !recomp_shared) {
+        uint32_t old = mem_read32(ctx, address);
+        mem_write32(ctx, address, value);
+        return old;
+    }
+    return __atomic_exchange_n(RECOMP_ATOMIC(uint32_t, ctx, address), value, __ATOMIC_SEQ_CST);
+}
+static inline uint8_t swap8(Context *ctx, uint32_t address, uint8_t value) {
+    if (!recomp_shared) {
+        uint8_t old = mem_read8(ctx, address);
+        mem_write8(ctx, address, value);
+        return old;
+    }
+    return __atomic_exchange_n(RECOMP_ATOMIC(uint8_t, ctx, address), value, __ATOMIC_SEQ_CST);
+}
+#define RECOMP_STREX(bits) \
+    static inline int strex##bits(Context *ctx, uint32_t address, uint##bits##_t value) { \
+        uint##bits##_t expected = (uint##bits##_t)ctx->exclusive_value, now; \
+        if ((address & (bits / 8 - 1)) || !recomp_shared) { \
+            __builtin_memcpy(&now, RECOMP_VIEW(ctx) + address, bits / 8); \
+            if (now != expected) return 0; \
+            __builtin_memcpy(RECOMP_VIEW(ctx) + address, &value, bits / 8); \
+            return 1; \
+        } \
+        return __atomic_compare_exchange_n(RECOMP_ATOMIC(uint##bits##_t, ctx, address), &expected, value, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); \
+    }
+RECOMP_STREX(8)
+RECOMP_STREX(16)
+RECOMP_STREX(32)
+RECOMP_STREX(64)
+#else
+static inline uint32_t swap32(Context *ctx, uint32_t address, uint32_t value) { uint32_t old = mem_read32(ctx, address); mem_write32(ctx, address, value); return old; }
+static inline uint8_t swap8(Context *ctx, uint32_t address, uint8_t value) { uint8_t old = mem_read8(ctx, address); mem_write8(ctx, address, value); return old; }
+static inline int strex8(Context *ctx, uint32_t address, uint8_t value) { mem_write8(ctx, address, value); return 1; }
+static inline int strex16(Context *ctx, uint32_t address, uint16_t value) { mem_write16(ctx, address, value); return 1; }
+static inline int strex32(Context *ctx, uint32_t address, uint32_t value) { mem_write32(ctx, address, value); return 1; }
+static inline int strex64(Context *ctx, uint32_t address, uint64_t value) { mem_write32(ctx, address, (uint32_t)value); mem_write32(ctx, address + 4, (uint32_t)(value >> 32)); return 1; }
+#endif
+
 #define C_EQ (F_Z)
 #define C_NE (!F_Z)
 #define C_CS (F_C)
@@ -298,7 +365,7 @@ static inline uint32_t media_saturate16(Context *ctx, uint32_t value, int bits, 
 }
 
 /* one lane of a parallel add or subtract, 8 or 16 bits wide. */
-static inline uint32_t media_lane(uint32_t a, uint32_t b, int width, int sub, int is_signed, int saturating,
+__attribute__((always_inline)) static inline uint32_t media_lane(uint32_t a, uint32_t b, int width, int sub, int is_signed, int saturating,
                                   int halving, int *ge) {
     uint32_t mask = width == 16 ? 0xFFFFu : 0xFFu;
     int32_t wide;
@@ -322,7 +389,19 @@ static inline uint32_t media_lane(uint32_t a, uint32_t b, int width, int sub, in
 /* sadd16, uqsub8, shasx and the rest. op1 picks signed or unsigned and
    plain, saturating or halving, op2 the lanes. only the plain forms set
    ge. */
-static inline uint32_t media_parallel(Context *ctx, int op1, int op2, uint32_t a, uint32_t b) {
+__attribute__((always_inline)) static inline uint32_t media_parallel(Context *ctx, int op1, int op2, uint32_t a, uint32_t b) {
+    /* uadd8, usub8, uqadd8, uqsub8, ssub8 and uhadd8, the four bytes at once */
+    if (((op1 == 5 || op1 == 6) && (op2 == 4 || op2 == 7)) || (op1 == 1 && op2 == 7)) {
+        /* ssub8's ge compares signed, unsigned with the top bits flipped */
+        if (op1 == 1) a ^= 0x80808080u, b ^= 0x80808080u;
+        uint32_t y = op2 == 4 ? b : ~b;
+        uint32_t sum = ((a & 0x7F7F7F7Fu) + (y & 0x7F7F7F7Fu) + (op2 == 7 ? 0x01010101u : 0)) ^ ((a ^ y) & 0x80808080u);
+        uint32_t carry = ((a & y) | ((a | y) & ~sum)) & 0x80808080u;
+        if (op1 == 6) return op2 == 4 ? sum | (carry >> 7) * 0xFF : sum & (carry >> 7) * 0xFF;
+        ctx->ge = (carry >> 7 & 1) | (carry >> 14 & 2) | (carry >> 21 & 4) | (carry >> 28 & 8);
+        return sum;
+    }
+    if (op1 == 7 && op2 == 4) return (a & b) + ((a ^ b) >> 1 & 0x7F7F7F7Fu);
     int is_signed = !(op1 & 4), saturating = (op1 & 3) == 2, halving = (op1 & 3) == 3;
     uint32_t result = 0;
     int ge = 0, g;
@@ -346,9 +425,8 @@ static inline uint32_t media_parallel(Context *ctx, int op1, int op2, uint32_t a
 
 /* sel, each byte from a where its ge bit is set and from b where not. */
 static inline uint32_t media_select(Context *ctx, uint32_t a, uint32_t b) {
-    uint32_t out = 0;
-    for (int i = 0; i < 4; i++) out |= ((ctx->ge >> i) & 1 ? a : b) & (0xFFu << (8 * i));
-    return out;
+    uint32_t from_a = (((uint32_t)ctx->ge & 0xF) * 0x00204081u & 0x01010101u) * 0xFF;
+    return (a & from_a) | (b & ~from_a);
 }
 
 /* adds the halves of a and b apart, for the accumulating packed extends. */
@@ -511,7 +589,7 @@ static inline float vfp_apply_s(int op, float a, float b, float acc) {
     case 6: return a + b;
     case 7: return a - b;
     case 8: return a / b;
-    default: return sqrtf(b);
+    default: return __builtin_sqrtf(b);
     }
 }
 
@@ -527,9 +605,9 @@ static inline double vfp_apply_d(int op, double a, double b, double acc) {
     case 7: return a - b;
     case 8: return a / b;
     case 9: return b;
-    case 10: return fabs(b);
+    case 10: return __builtin_fabs(b);
     case 11: return -b;
-    default: return sqrt(b);
+    default: return __builtin_sqrt(b);
     }
 }
 
@@ -659,8 +737,8 @@ static inline void recomp_call(Context *ctx) {
 
 /* a function written by hand to run instead of the one at address, odd for
    Thumb, or at an offset in a module. see docs/overrides.md. */
-#define RECOMP_OVERRIDE(address) void override_##address(Context *ctx)
-#define RECOMP_OVERRIDE_IN(module, offset) void override_##module##_##offset(Context *ctx)
+#define RECOMP_OVERRIDE(address) RECOMP_APART void override_##address(Context *ctx)
+#define RECOMP_OVERRIDE_IN(module, offset) RECOMP_APART void override_##module##_##offset(Context *ctx)
 
 /* the generated function an override replaces, to run with CALL. */
 #define RECOMP_ORIGINAL(address) original_##address

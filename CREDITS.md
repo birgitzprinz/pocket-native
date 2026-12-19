@@ -31,8 +31,9 @@ pull requests:
   and faster shader building on first runs ([#42](https://github.com/whovian64/pocket-native/pull/42))
 - **AeolusUX**: the RG52 Mini's stick and screen rotation, the RK3566
   right stick and profile names ([#31](https://github.com/whovian64/pocket-native/pull/31)),
-  the battery on Knulli, the Pokémon profiles ([#9](https://github.com/whovian64/pocket-native/pull/9))
-  and README fixes ([#13](https://github.com/whovian64/pocket-native/pull/13))
+  the battery on Knulli, the Pokémon profiles ([#9](https://github.com/whovian64/pocket-native/pull/9)),
+  README fixes ([#13](https://github.com/whovian64/pocket-native/pull/13))
+  and the Windows kit's icon ([#138](https://github.com/whovian64/pocket-native/pull/138))
 - **iArti**: the RG DS under ROCKNIX, both panels, both touch screens and
   its pad ([#17](https://github.com/whovian64/pocket-native/pull/17)),
   every toggle shown in the advanced settings ([#16](https://github.com/whovian64/pocket-native/pull/16))
@@ -41,7 +42,7 @@ pull requests:
   Stretch filling both displays on two-screen handhelds ([#32](https://github.com/whovian64/pocket-native/pull/32))
   the device's motion sensors on Android ([#53](https://github.com/whovian64/pocket-native/pull/53))
   and texture packs ([#52](https://github.com/whovian64/pocket-native/pull/52))
-- **kxn203**: game profiles ([#3](https://github.com/whovian64/pocket-native/pull/3))
+- **kxn203**: game profiles ([#3](https://github.com/whovian64/pocket-native/pull/3), [#97](https://github.com/whovian64/pocket-native/pull/97))
   the script that rebuilds every game built before ([#34](https://github.com/whovian64/pocket-native/pull/34))
   and Bravely Default's real-time GPU ([#67](https://github.com/whovian64/pocket-native/pull/67))
 - **Kvn0l**: the Monster Hunter 4 Ultimate profile
@@ -54,6 +55,15 @@ pull requests:
 - **birgitzprinz**: the RG351P/M's OSH PB pad ([#45](https://github.com/whovian64/pocket-native/pull/45))
 - **AleWiccan**: TrimUI handhelds on their stock firmware's PowerVR driver ([#70](https://github.com/whovian64/pocket-native/pull/70))
 - **buffgwen**: nuubOS's Wayland window ([#82](https://github.com/whovian64/pocket-native/pull/82))
+- **Marlos001**: homebrew saves on the SD card ([#78](https://github.com/whovian64/pocket-native/pull/78))
+  vertex buffers kept alive through index uploads ([#87](https://github.com/whovian64/pocket-native/pull/87)),
+  stale textures from overlapping rows ([#79](https://github.com/whovian64/pocket-native/pull/79)),
+  Mario Kart 7's Time Trials ghosts ([#116](https://github.com/whovian64/pocket-native/pull/116))
+  and the guides to restoring a Pokémon save and Emerald 3DS's map tiles ([#117](https://github.com/whovian64/pocket-native/pull/117), [#118](https://github.com/whovian64/pocket-native/pull/118))
+- **jacob-sl**: draws merged on Panfrost handhelds ([#151](https://github.com/whovian64/pocket-native/pull/151)),
+  less memory used there ([#150](https://github.com/whovian64/pocket-native/pull/150)),
+  right eye skipping that lasts a whole session ([#153](https://github.com/whovian64/pocket-native/pull/153))
+  and Mario Kart 7's lens flare without reading back the whole depth buffer ([#154](https://github.com/whovian64/pocket-native/pull/154))
 
 ## Menu font
 
